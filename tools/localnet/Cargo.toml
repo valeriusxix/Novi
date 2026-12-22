@@ -1,0 +1,24 @@
+[package]
+name = "localnet"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "A one-machine Stellar network for development: runs real contracts and answers the Stellar RPC calls this project makes"
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "2"
+serde_json = "1"
+sha2 = "0.10"
+soroban-env-host = { version = "=25.2.2", features = ["recording_mode", "testutils"] }
+stellar-strkey = "0.0.13"
+tiny_http = "0.12"
+
+[workspace]
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+strip = "symbols"

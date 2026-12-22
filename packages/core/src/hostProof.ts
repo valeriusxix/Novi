@@ -1,19 +1,19 @@
 import { Address, hash, Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk'
 
 /**
- * What a host key signs to be registered in the host registry, built locally.
+ * What a host key signs to be registered in the market, built locally.
  *
- * Host keys are public, so the registry asks for proof that whoever registers
- * one holds it. The bytes match `prepare_host_proof` in contracts/host-registry:
- * the XDR of an ScVal map with keys domain ("hostproof"), host_key, network
- * (sha256 of the network passphrase), owner and registry, in that order. The
+ * Host keys are public, so the contract asks for proof that whoever registers
+ * one holds it. The bytes match `prepare_host_proof` in contracts/market:
+ * the XDR of an ScVal map with keys domain ("hostproof"), host_key, market,
+ * network (sha256 of the network passphrase) and owner, in that order. The
  * fixture test-fixtures/host-proof.json is checked against both sides.
  */
 export const HOST_PROOF_DOMAIN = 'hostproof'
 
 export interface HostProof {
-  /** The registry contract (C...) the host is being registered in. */
-  registry: string
+  /** The market contract (C...) the host is being registered in. */
+  market: string
   /** The account (G...) that registers the host and receives its earnings. */
   owner: string
   /** The host's signing key (G...). */
@@ -21,14 +21,14 @@ export interface HostProof {
   networkPassphrase: string
 }
 
-export function hostProofBytes({ registry, owner, hostKey, networkPassphrase }: HostProof): Buffer {
+export function hostProofBytes({ market, owner, hostKey, networkPassphrase }: HostProof): Buffer {
   const entry = (key: string, val: xdr.ScVal) => new xdr.ScMapEntry({ key: nativeToScVal(key, { type: 'symbol' }), val })
   const map = xdr.ScVal.scvMap([
     entry('domain', nativeToScVal(HOST_PROOF_DOMAIN, { type: 'symbol' })),
     entry('host_key', xdr.ScVal.scvBytes(Keypair.fromPublicKey(hostKey).rawPublicKey())),
+    entry('market', new Address(market).toScVal()),
     entry('network', xdr.ScVal.scvBytes(hash(Buffer.from(networkPassphrase)))),
     entry('owner', new Address(owner).toScVal()),
-    entry('registry', new Address(registry).toScVal()),
   ])
   return Buffer.from(map.toXDR())
 }

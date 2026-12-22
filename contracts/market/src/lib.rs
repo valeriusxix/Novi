@@ -46,7 +46,7 @@ pub const SLOTS: u32 = 8;
 /// "No host" and, in `award`, "no winner".
 pub const NOBODY: u32 = u32::MAX;
 /// Bytes in a sealed box (see packages/core/src/seal.ts).
-pub const BOX_BYTES: u32 = 183;
+pub const BOX_BYTES: u32 = 247;
 /// Seconds bidding may stay open.
 pub const WINDOW: core::ops::RangeInclusive<u32> = 10..=3600;
 /// Seconds between the end of bidding and the moment the boxes can be opened,
