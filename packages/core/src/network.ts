@@ -1,6 +1,6 @@
 import { Asset, Networks } from '@stellar/stellar-sdk'
 
-// process.env only exists in Node; the dashboard runs this code in the browser.
+// process.env only exists in Node; the site runs this code in the browser.
 const env: Record<string, string | undefined> =
   typeof process !== 'undefined' && process.env ? process.env : {}
 
@@ -42,18 +42,23 @@ export function envFlag(name: string, fallback: boolean): boolean {
   throw new Error(`${name} must be true or false, got "${v}"`)
 }
 
-/** Runs on Stellar testnet only in this build. */
+/** Stellar testnet, the only network this build runs on, or a stand-in for it on this machine (tools/localnet). */
 export const TESTNET = {
   id: 'testnet' as const,
   passphrase: Networks.TESTNET,
   rpcUrl: envOr('MARKET_RPC_URL', 'https://soroban-testnet.stellar.org'),
-  horizonUrl: envOr('MARKET_HORIZON_URL', 'https://horizon-testnet.stellar.org'),
-  friendbotUrl: 'https://friendbot.stellar.org',
+  friendbotUrl: envOr('MARKET_FRIENDBOT_URL', 'https://friendbot.stellar.org'),
   explorer: 'https://stellar.expert/explorer/testnet',
 }
 
 /** Stellar Asset Contract address for native XLM on testnet. */
 export const XLM_SAC_TESTNET = Asset.native().contractId(Networks.TESTNET)
+
+/**
+ * Hex hash of the one-way channel wasm (contracts/channel). The relay takes no
+ * channel that runs other code. `npm run build:contracts` checks it.
+ */
+export const CHANNEL_WASM = '2a845ef60b5b7575797a631518f4b4ec1bc840253302a9fb0bfcea95caf7bce7'
 
 /** 1 XLM = 10,000,000 stroops. */
 export const STROOPS_PER_XLM = 10_000_000n

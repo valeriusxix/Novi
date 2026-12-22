@@ -1,14 +1,14 @@
 /**
  * Builds the contracts so that the same code gives the same wasm on every
- * machine, and so the same hash: the relay and the dashboard only take
- * channels that run code with a hash they know.
+ * machine, and so the same hash: the relay only takes channels that run code
+ * with a hash it knows.
  *
  * rust-toolchain.toml fixes the compiler and Cargo.lock the crates. What is
  * left is where they are on this machine: rustc writes the paths of source
  * files into the wasm (as the places a panic can come from), so those are
  * replaced here.
  *
- * With --check it fails if the channel's hash is not the one in the dashboard's config.
+ * With --check it fails if the channel's hash is not the one in packages/core/src/network.ts.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CONFIG } from '../apps/dashboard/src/config.ts'
+import { CHANNEL_WASM } from '../packages/core/src/index.ts'
 
 const contracts = fileURLToPath(new URL('../contracts', import.meta.url))
 const rustc = (...args: string[]) => execFileSync('rustc', args, { cwd: contracts, encoding: 'utf8' })
@@ -34,8 +34,8 @@ const { status } = spawnSync('cargo', ['build', '--locked', '--target', 'wasm32v
 if (status !== 0) process.exit(status ?? 1)
 
 const hash = (name: string) => createHash('sha256').update(readFileSync(join(contracts, 'target', 'wasm32v1-none', 'release', `${name}.wasm`))).digest('hex')
-console.log(`registry ${hash('host_registry')}\nchannel  ${hash('channel')}`)
-if (hash('channel') !== CONFIG.channelWasm) {
-  console.log(`The dashboard knows another channel hash. Set channelWasm in apps/dashboard/src/config.ts to ${hash('channel')}`)
+console.log(`market  ${hash('market')}\nchannel ${hash('channel')}`)
+if (hash('channel') !== CHANNEL_WASM) {
+  console.log(`packages/core/src/network.ts has another channel hash. Set CHANNEL_WASM there to ${hash('channel')}`)
   if (process.argv.includes('--check')) process.exit(1)
 }

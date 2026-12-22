@@ -12,9 +12,10 @@ use sha2::{Digest, Sha256};
 use soroban_env_host::{
     budget::Budget,
     e2e_invoke::{invoke_host_function, invoke_host_function_in_recording_mode, RecordingInvocationAuthMode},
-    storage::{EntryWithLiveUntil, SnapshotSource},
+    storage::{EntryWithLiveUntil, SnapshotSource, Storage},
+    vm::VersionedContractCodeCostInputs,
     xdr::*,
-    HostError, LedgerInfo,
+    Host, HostError, LedgerInfo, ModuleCache,
 };
 
 pub const PASSPHRASE: &str = "Test SDF Network ; September 2015";
@@ -22,6 +23,7 @@ pub const PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const MAX_INSTRUCTIONS: u64 = 400_000_000;
 const MAX_MEMORY: u64 = 128 * 1024 * 1024;
 const FEE: i64 = 100;
+const PROTOCOL: u32 = 25;
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
@@ -47,13 +49,14 @@ pub struct EventRecord {
     pub event: ContractEvent,
 }
 
-#[derive(Default)]
 pub struct Ledger {
     pub sequence: u32,
     pub closed_at: u64,
     entries: BTreeMap<LedgerKey, (LedgerEntry, Option<u32>)>,
     pub outcomes: BTreeMap<[u8; 32], Outcome>,
     pub events: Vec<EventRecord>,
+    /// Contract code as validators keep it, parsed: running a contract is priced on the assumption that they do.
+    modules: ModuleCache,
 }
 
 struct Snapshot(BTreeMap<LedgerKey, (LedgerEntry, Option<u32>)>);
@@ -73,7 +76,8 @@ pub struct Simulated {
 impl Ledger {
     /// A new network, with the contract for native XLM in place.
     pub fn new(now: u64) -> Self {
-        let mut ledger = Ledger { sequence: 1, closed_at: now, ..Default::default() };
+        let modules = ModuleCache::new(&compiler()).expect("an empty cache");
+        let mut ledger = Ledger { sequence: 1, closed_at: now, entries: BTreeMap::new(), outcomes: BTreeMap::new(), events: vec![], modules };
         let nobody = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([0; 32])));
         let deploy = HostFunction::CreateContract(CreateContractArgs {
             contract_id_preimage: ContractIdPreimage::Asset(Asset::Native),
@@ -86,7 +90,7 @@ impl Ledger {
 
     fn info(&self) -> LedgerInfo {
         LedgerInfo {
-            protocol_version: 25,
+            protocol_version: PROTOCOL,
             sequence_number: self.sequence,
             timestamp: self.closed_at,
             network_id: sha256(PASSPHRASE.as_bytes()),
@@ -146,8 +150,8 @@ impl Ledger {
             .map_err(|e| format!("{e:?}"))?;
         let result = run.invoke_result.map_err(|e| format!("{e:?}"))?;
         let mut resources = run.resources;
-        // The same margin as the public RPC servers add.
-        resources.instructions = (resources.instructions as f64 * 1.04) as u32 + 50_000;
+        // Some margin, as the public RPC servers add.
+        resources.instructions = (resources.instructions as f64 * 1.05) as u32 + 100_000;
         Ok(Simulated { result, auth: run.auth, data: SorobanTransactionData { ext: SorobanTransactionDataExt::V0, resources, resource_fee: 10_000 } })
     }
 
@@ -164,7 +168,7 @@ impl Ledger {
         }
         let auth: Vec<Vec<u8>> = auth.iter().map(xdr).collect();
         let mut diagnostics = vec![];
-        let run = invoke_host_function(&budget, true, xdr(f), xdr(resources), &[], xdr(source), auth.into_iter(), self.info(), entries.into_iter(), ttls.into_iter(), seed.to_vec(), &mut diagnostics, None, None)
+        let run = invoke_host_function(&budget, true, xdr(f), xdr(resources), &[], xdr(source), auth.into_iter(), self.info(), entries.into_iter(), ttls.into_iter(), seed.to_vec(), &mut diagnostics, None, Some(self.modules.clone()))
             .map_err(|e| format!("{e:?}"))?;
         let result = run.encoded_invoke_result.map_err(|e| format!("{e:?}"))?;
         let written: usize = run.ledger_changes.iter().filter_map(|c| c.encoded_new_value.as_ref()).map(Vec::len).sum();
@@ -177,6 +181,9 @@ impl Ledger {
             if let Some(value) = change.encoded_new_value {
                 let mut entry = LedgerEntry::from_xdr(&value, Limits::none()).unwrap();
                 entry.last_modified_ledger_seq = self.sequence;
+                if let LedgerEntryData::ContractCode(code) = &entry.data {
+                    self.keep_module(code);
+                }
                 self.entries.insert(key, (entry, ttl));
             } else if change.read_only {
                 if let Some(slot) = self.entries.get_mut(&key) {
@@ -188,6 +195,14 @@ impl Ledger {
         }
         let events = run.encoded_contract_events.iter().map(|e| ContractEvent::from_xdr(e, Limits::none()).unwrap()).collect();
         Ok((ScVal::from_xdr(&result, Limits::none()).unwrap(), events))
+    }
+
+    fn keep_module(&self, code: &ContractCodeEntry) {
+        let cost = match &code.ext {
+            ContractCodeEntryExt::V0 => VersionedContractCodeCostInputs::V0 { wasm_bytes: code.code.len() },
+            ContractCodeEntryExt::V1(v1) => VersionedContractCodeCostInputs::V1(v1.cost_inputs.clone()),
+        };
+        self.modules.parse_and_cache_module(&compiler(), PROTOCOL, &code.hash, &code.code, cost).expect("code that was accepted");
     }
 
     /// What is wrong with a transaction before it is even tried, if anything.
@@ -306,6 +321,13 @@ impl Ledger {
             _ => Err((OperationResult::OpNotSupported, "this network does not do that operation".into())),
         }
     }
+}
+
+/// A host that is only used to parse contracts, without limits.
+fn compiler() -> Host {
+    let budget = Budget::default();
+    budget.reset_unlimited().unwrap();
+    Host::with_storage_and_budget(Storage::default(), budget)
 }
 
 pub fn account_key(id: &AccountId) -> LedgerKey {
