@@ -1,0 +1,150 @@
+name: Testnet run
+
+# Runs the testnet scripts from GitHub, for when the repo isn't checked out locally.
+# Start it from the Actions tab (Run workflow). Testnet only: Friendbot funds every account.
+# Needs the repository secret MARKET_STATE_KEY, which protects the keys it saves for later runs.
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: Which test to run after setup
+        type: choice
+        default: full
+        options:
+          - full
+          - private-fund
+          - channel
+          - setup-only
+      model:
+        description: Also run a small language model job on the host (full run only)
+        type: boolean
+        default: true
+      fresh:
+        description: Start over with new keys and contracts (the relay and dashboard then need the new ids)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+# Runs that send transactions with the same testnet keys wait for each other.
+concurrency:
+  group: testnet-keys
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  testnet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      saved: ${{ steps.save.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check that the testnet keys will be protected
+        env:
+          MARKET_STATE_KEY: ${{ secrets.MARKET_STATE_KEY }}
+        run: .github/scripts/state.sh check-key
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the Rust version named in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            contracts
+            tools/private-fund
+      - run: npm ci
+      - run: npm run build:contracts
+      - name: Build the private pool tool
+        if: inputs.script == 'private-fund' || inputs.script == 'full'
+        run: npm run build:fund
+      # Reuse the accounts and contracts from the last run, so the registry stays the same.
+      # Only state saved by an earlier manual run of this workflow in this repository is
+      # trusted: workflow_dispatch needs write access, so a pull request (from a fork or
+      # not) cannot plant the state this run starts from.
+      - name: Restore testnet state from the last run
+        if: ${{ !inputs.fresh }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKET_STATE_KEY: ${{ secrets.MARKET_STATE_KEY }}
+        run: .github/scripts/state.sh restore .market/testnet.json
+      - name: Set up testnet accounts and contracts
+        run: npm run testnet:setup 2>&1 | tee setup.log
+      - name: Payment channel test
+        if: inputs.script == 'channel'
+        run: npm run testnet:channel 2>&1 | tee test.log
+      - name: Private pool funding test
+        if: inputs.script == 'private-fund'
+        run: npm run testnet:private-fund 2>&1 | tee test.log
+      - name: Install the small language model runtime
+        if: inputs.script == 'full' && inputs.model
+        run: npm install --no-save @huggingface/transformers@3.8.1
+      - name: Full flow, agent to receipt
+        if: inputs.script == 'full'
+        env:
+          MARKET_HOST_MODEL: ${{ inputs.model && 'HuggingFaceTB/SmolLM2-135M-Instruct' || '' }}
+        run: npm run testnet:e2e 2>&1 | tee test.log
+      - name: Summary
+        if: always()
+        run: |
+          echo '## Testnet run (${{ inputs.script }})' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat setup.log test.log 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      # Receipts and public ids from the full run (no keys).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && inputs.script == 'full'
+        with:
+          name: market-e2e
+          path: .market/e2e/
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: ignore
+      # Testnet-only keys and contract ids, kept so later runs can reuse them, and encrypted
+      # because everyone who can read this repository can download its artifacts.
+      # Never use these keys on mainnet.
+      - name: Encrypt the testnet state
+        id: encrypt
+        if: always()
+        env:
+          MARKET_STATE_KEY: ${{ secrets.MARKET_STATE_KEY }}
+        run: |
+          if [ ! -f .market/testnet.json ]; then echo "No testnet state to save"; exit 0; fi
+          .github/scripts/state.sh encrypt .market/testnet.json testnet.json.gpg
+          echo "done=true" >> "$GITHUB_OUTPUT"
+      - name: Save the testnet state
+        id: save
+        if: always() && steps.encrypt.outputs.done == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: market-testnet-state-encrypted
+          path: testnet.json.gpg
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+  # Runs from before the state was encrypted left the keys readable in their artifacts. Those go
+  # once an encrypted copy is saved. This is the only job that may delete anything.
+  remove-unencrypted-state:
+    needs: testnet
+    if: always() && needs.testnet.outputs.saved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/state.sh delete-unencrypted

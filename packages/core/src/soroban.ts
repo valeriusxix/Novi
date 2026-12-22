@@ -1,0 +1,301 @@
+import {
+  Account,
+  Address,
+  BASE_FEE,
+  Contract,
+  Keypair,
+  Operation,
+  rpc,
+  scValToNative,
+  SorobanDataBuilder,
+  TransactionBuilder,
+  xdr,
+  hash,
+  type Transaction,
+} from '@stellar/stellar-sdk'
+import { TESTNET } from './network.ts'
+
+/** Longest one RPC request may take before it is given up (the SDK's default is no limit). */
+export const RPC_TIMEOUT_MS = 15_000
+
+/** Small helpers for sending Soroban transactions with one signer (Node only). */
+export function rpcServer(url: string | undefined = TESTNET.rpcUrl, timeout = RPC_TIMEOUT_MS): rpc.Server {
+  const u = url?.trim() || TESTNET.rpcUrl
+  return new rpc.Server(u, { allowHttp: u.startsWith('http://'), timeout })
+}
+
+export interface SentTx {
+  hash: string
+  returnValue?: unknown
+  ledger?: number
+}
+
+/** How long a transaction stays valid after it is built. */
+export const TX_VALID_SECONDS = 60
+
+/** Enough to look a transaction up again later: its hash and the time (unix seconds) after which no ledger may take it. */
+export interface TxRef {
+  hash: string
+  maxTime: number
+}
+
+/**
+ * The transaction did not take effect and never will: the contract or the
+ * network refused it, it failed on chain, or its time ran out before a ledger
+ * took it. Doing the same thing again with a new transaction is safe.
+ */
+export class TxRejectedError extends Error {
+  constructor(
+    message: string,
+    readonly hash?: string,
+    /** Refused only because another transaction from the account used its sequence number first. */
+    readonly staleSequence = false,
+  ) {
+    super(message)
+  }
+}
+
+/**
+ * The transaction was handed to the network but its outcome could not be
+ * learned: it may still have taken effect. Look `tx` up with `txOutcome`
+ * before doing the same thing again, or a payment could be made twice.
+ */
+export class TxUnknownError extends Error {
+  constructor(
+    readonly tx: TxRef,
+    why: string,
+  ) {
+    super(`transaction ${tx.hash} was sent, but its outcome is not known: ${why}`)
+  }
+}
+
+/**
+ * What became of a transaction.
+ * - `success` / `failed`: a ledger took it.
+ * - `expired`: no ledger took it in time and none can any more.
+ * - `pending`: not seen yet, and it may still be taken.
+ * - `unknown`: the RPC's history no longer reaches back to when it was sent.
+ */
+export type TxOutcome = 'success' | 'failed' | 'expired' | 'pending' | 'unknown'
+
+/** Works out a transaction's fate from one `getTransaction` answer. */
+function outcomeOf(res: rpc.Api.GetTransactionResponse, tx: TxRef): TxOutcome {
+  if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) return 'success'
+  if (res.status === rpc.Api.GetTransactionStatus.FAILED) return 'failed'
+  // "Not found" only counts if the RPC has every ledger the transaction could be in.
+  // (Number(): the RPC sends these times as strings, whatever the SDK's types say.)
+  if (Number(res.oldestLedgerCloseTime) > tx.maxTime - TX_VALID_SECONDS) return 'unknown'
+  // Close times only go up, so once a ledger closed after maxTime no later one can take it.
+  if (Number(res.latestLedgerCloseTime) > tx.maxTime) return 'expired'
+  return 'pending'
+}
+
+/** Look up a transaction that was sent earlier. */
+export async function txOutcome(server: rpc.Server, tx: TxRef): Promise<TxOutcome> {
+  return outcomeOf(await server.getTransaction(tx.hash), tx)
+}
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const reasonOf = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+/**
+ * Send a signed transaction and wait until its outcome is certain. If a
+ * request fails or the network is busy, the same signed transaction is sent
+ * again. That is safe: one signed transaction can take effect only once.
+ *
+ * Returns once a ledger has taken it. Throws `TxRejectedError` if it certainly
+ * had no effect, or `TxUnknownError` if that could not be found out.
+ */
+export async function submitTx(
+  server: rpc.Server,
+  tx: Transaction,
+  opts: { pollMs?: number; giveUpAfterMs?: number } = {},
+): Promise<SentTx> {
+  const maxTime = Number(tx.timeBounds?.maxTime ?? 0)
+  if (!maxTime) throw new Error('transaction needs a time limit, or its outcome could stay open for ever')
+  const ref: TxRef = { hash: Buffer.from(tx.hash()).toString('hex'), maxTime }
+  const pollMs = opts.pollMs ?? 1000
+  // By then the transaction has expired and a healthy RPC has seen the ledger that proves it.
+  const giveUpAt = Date.now() + (opts.giveUpAfterMs ?? (TX_VALID_SECONDS + 30) * 1000)
+  let send = true
+  let mayHaveArrived = false
+  let why = 'no ledger has taken it yet'
+  for (;;) {
+    if (send) {
+      try {
+        const sent = await server.sendTransaction(tx)
+        if (sent.status === 'PENDING' || sent.status === 'DUPLICATE') send = false
+        else if (sent.status === 'ERROR') {
+          const code = sent.errorResult?.result.type ?? 'unknown error'
+          // Refused before it was ever queued. After an attempt that may have arrived, though, a
+          // refusal can just mean "I already have it", so look for it instead of sending on.
+          if (!mayHaveArrived) throw new TxRejectedError(`the network refused the transaction: ${code}`, ref.hash, code === 'txBadSeq')
+          send = false
+          why = `the network refused a repeat: ${code}`
+        } else why = 'the network is busy'
+      } catch (e) {
+        if (e instanceof TxRejectedError) throw e
+        mayHaveArrived = true
+        why = reasonOf(e)
+      }
+    }
+    await pause(pollMs)
+    let res: rpc.Api.GetTransactionResponse | undefined
+    try {
+      res = await server.getTransaction(ref.hash)
+    } catch (e) {
+      why = reasonOf(e)
+    }
+    if (res) {
+      const outcome = outcomeOf(res, ref)
+      if (outcome === 'success') {
+        const ok = res as rpc.Api.GetSuccessfulTransactionResponse
+        return { hash: ref.hash, returnValue: ok.returnValue ? scValToNative(ok.returnValue) : undefined, ledger: ok.ledger }
+      }
+      if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash)
+      if (outcome === 'expired') throw new TxRejectedError(`transaction ${ref.hash} expired before a ledger took it (${why})`, ref.hash)
+    }
+    if (Date.now() > giveUpAt) throw new TxUnknownError(ref, why)
+  }
+}
+
+export interface SendOptions {
+  passphrase?: string
+  /**
+   * Called with the transaction's hash after it is signed and before it is
+   * sent. Write the hash down here for anything that must not be done twice:
+   * after a crash, `txOutcome` tells whether it went through.
+   */
+  onSigned?: (tx: TxRef) => void | Promise<void>
+  /** A Soroban operation is simulated first to get its resources and fee. Classic ones are not. */
+  soroban?: boolean
+  /** Ledger entries for operations that take them from the footprint (extending their life). */
+  sorobanData?: xdr.SorobanTransactionData
+}
+
+/** Find out a Soroban transaction's resources and fee by running it on the RPC, without sending it. */
+async function prepare(server: rpc.Server, tx: Transaction): Promise<Transaction> {
+  const sim = await server.simulateTransaction(tx)
+  // The contract refuses the call as things stand. Unlike an RPC that does not answer, that is a definite no.
+  if (rpc.Api.isSimulationError(sim)) throw new TxRejectedError(`the call was refused before it was sent: ${sim.error}`)
+  return rpc.assembleTransaction(tx, sim).build()
+}
+
+/** Build, simulate, sign, send and wait for one Soroban operation (or a classic one, with `soroban: false`). */
+export async function sendOp(server: rpc.Server, signer: Keypair, op: xdr.Operation, opts: SendOptions = {}): Promise<SentTx> {
+  for (let attempt = 1; ; attempt++) {
+    const account = await server.getAccount(signer.publicKey())
+    const builder = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: opts.passphrase ?? TESTNET.passphrase })
+      .addOperation(op)
+      .setTimeout(TX_VALID_SECONDS)
+    if (opts.sorobanData) builder.setSorobanData(opts.sorobanData)
+    const built = builder.build()
+    const tx = opts.soroban === false ? built : await prepare(server, built)
+    tx.sign(signer)
+    await opts.onSigned?.({ hash: Buffer.from(tx.hash()).toString('hex'), maxTime: Number(tx.timeBounds!.maxTime) })
+    try {
+      return await submitTx(server, tx)
+    } catch (e) {
+      // Another transaction from this account got in first: build it again with the next sequence number.
+      if (!(e instanceof TxRejectedError && e.staleSequence) || attempt >= 3) throw e
+      await pause(1000)
+    }
+  }
+}
+
+/** Build, sign, send and wait for one classic operation (no simulation step). */
+export function sendClassicOp(server: rpc.Server, signer: Keypair, op: xdr.Operation, opts: SendOptions = {}): Promise<SentTx> {
+  return sendOp(server, signer, op, { ...opts, soroban: false })
+}
+
+/** Ledgers in about 30 days, at 5 seconds a ledger. */
+export const LEDGERS_30_DAYS = 518_400
+
+/**
+ * Keep a contract readable: extend the life of its instance and its code to
+ * about 30 days from now. Entries that live longer already are left alone.
+ * Anyone may pay for this; it changes nothing else.
+ */
+export function extendContractTtl(server: rpc.Server, signer: Keypair, contractId: string, wasmHashHex: string, extendTo = LEDGERS_30_DAYS): Promise<SentTx> {
+  const instance = new Contract(contractId).getFootprint()
+  const code = xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: Buffer.from(wasmHashHex, 'hex') }))
+  return sendOp(server, signer, Operation.extendFootprintTtl({ extendTo }), {
+    sorobanData: new SorobanDataBuilder().setReadOnly([instance, code]).build(),
+  })
+}
+
+/**
+ * Read-only contract call through simulation. The source is only a name to the
+ * RPC: the account need not exist, so there is no need to look it up first.
+ */
+export async function simulateCall(
+  server: rpc.Server,
+  sourcePublicKey: string,
+  contractId: string,
+  fn: string,
+  args: xdr.ScVal[] = [],
+  passphrase = TESTNET.passphrase,
+): Promise<unknown> {
+  const tx = new TransactionBuilder(new Account(sourcePublicKey, '0'), { fee: BASE_FEE, networkPassphrase: passphrase })
+    .addOperation(Operation.invokeContractFunction({ contract: contractId, function: fn, args }))
+    .setTimeout(60)
+    .build()
+  const sim = await server.simulateTransaction(tx)
+  if (rpc.Api.isSimulationError(sim)) throw new Error(`simulate ${fn}: ${sim.error}`)
+  const retval = sim.result?.retval
+  return retval ? scValToNative(retval) : undefined
+}
+
+export async function invoke(
+  server: rpc.Server,
+  signer: Keypair,
+  contractId: string,
+  fn: string,
+  args: xdr.ScVal[] = [],
+  opts: SendOptions = {},
+): Promise<SentTx> {
+  return sendOp(server, signer, Operation.invokeContractFunction({ contract: contractId, function: fn, args }), opts)
+}
+
+/** Upload WASM if the network doesn't have it yet. Returns the hex hash and the upload tx (if any). */
+export async function uploadWasm(server: rpc.Server, signer: Keypair, wasm: Uint8Array): Promise<{ wasmHash: string; tx?: string }> {
+  const wasmHash = Buffer.from(hash(Buffer.from(wasm))).toString('hex')
+  try {
+    const sent = await sendOp(server, signer, Operation.uploadContractWasm({ wasm }))
+    return { wasmHash, tx: sent.hash }
+  } catch (e) {
+    // Re-uploading the same code is harmless but can fail simulation on some RPCs.
+    const msg = e instanceof Error ? e.message : String(e)
+    if (/exist/i.test(msg)) return { wasmHash }
+    throw e
+  }
+}
+
+/** Deploy a contract from an uploaded WASM hash, running its constructor. */
+export async function deployContract(
+  server: rpc.Server,
+  signer: Keypair,
+  wasmHashHex: string,
+  constructorArgs: xdr.ScVal[],
+): Promise<{ contractId: string; tx: string }> {
+  const salt = Keypair.random().rawPublicKey()
+  const op = Operation.createCustomContract({
+    address: new Address(signer.publicKey()),
+    wasmHash: Buffer.from(wasmHashHex, 'hex'),
+    constructorArgs,
+    salt,
+  })
+  const sent = await sendOp(server, signer, op)
+  const contractId = String(sent.returnValue)
+  if (!contractId.startsWith('C')) throw new Error(`Unexpected deploy result: ${contractId}`)
+  return { contractId, tx: sent.hash }
+}
+
+/** Fund a testnet account with Friendbot (no-op if it already exists). */
+export async function friendbot(publicKey: string): Promise<void> {
+  const res = await fetch(`${TESTNET.friendbotUrl}/?addr=${encodeURIComponent(publicKey)}`, { signal: AbortSignal.timeout(60_000) })
+  if (res.ok) return
+  const body = await res.text()
+  if (/already funded|createAccountAlreadyExist|op_already_exists/i.test(body)) return
+  throw new Error(`Friendbot failed for ${publicKey}: ${res.status} ${body.slice(0, 200)}`)
+}

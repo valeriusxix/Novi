@@ -1,0 +1,6 @@
+# A contract's hash depends on the compiler, so its version is fixed here. rustup installs it by itself.
+# After changing it, run `npm run build:contracts` and `npm run build:prover`, and update the hashes they print.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+targets = ["wasm32v1-none", "wasm32-unknown-unknown"]

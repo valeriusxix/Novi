@@ -1,0 +1,27 @@
+[package]
+name = "auction-prover"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "The prover as WebAssembly, for the relay"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+auction-circuit = { path = "../circuit" }
+ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-groth16 = { version = "0.5", default-features = false }
+ark-std = { version = "0.5", default-features = false }
+dlmalloc = { version = "0.2", features = ["global"] }
+rand_chacha = { version = "0.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[workspace]

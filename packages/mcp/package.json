@@ -1,0 +1,21 @@
+{
+  "name": "@market/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server exposing the rent_compute tool to agents",
+  "bin": {
+    "market-mcp": "./bin/market-mcp.mjs"
+  },
+  "scripts": {
+    "start": "tsx src/server.ts"
+  },
+  "dependencies": {
+    "@market/core": "0.1.0",
+    "@market/sdk": "0.1.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "@stellar/stellar-sdk": "^17.5.0",
+    "zod": "^4.6.7",
+    "tsx": "^4.19.0"
+  }
+}

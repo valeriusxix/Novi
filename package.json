@@ -1,0 +1,40 @@
+{
+  "name": "cella-market",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Private, pay-per-second compute rental for AI agents on Stellar",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "exec node --import tsx apps/relay/src/serve.ts",
+    "build:contracts": "tsx scripts/build-contracts.ts",
+    "test:contracts": "cd contracts && cargo test",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "tsc -p tsconfig.json && tsc -p apps/dashboard",
+    "testnet:setup": "tsx scripts/testnet-setup.ts",
+    "testnet:channel": "tsx scripts/channel-test.ts",
+    "build:fund": "cargo build --release --manifest-path tools/private-fund/Cargo.toml",
+    "testnet:private-fund": "tsx scripts/private-fund.ts",
+    "testnet:e2e": "tsx scripts/e2e.ts",
+    "relay": "node --import tsx apps/relay/src/main.ts",
+    "host": "node --import tsx apps/host/src/main.ts",
+    "mcp": "node packages/mcp/bin/market-mcp.mjs",
+    "dashboard": "npm run dev -w @market/dashboard",
+    "build:dashboard": "npm run build -w @market/dashboard"
+  },
+  "dependencies": {
+    "tsx": "^4.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  }
+}

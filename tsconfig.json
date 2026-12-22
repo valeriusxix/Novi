@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.base.json",
+  "include": [
+    "packages/*/src",
+    "apps/*/src",
+    "scripts"
+  ],
+  "exclude": [
+    "apps/dashboard"
+  ]
+}
