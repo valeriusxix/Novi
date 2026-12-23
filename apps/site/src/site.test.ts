@@ -1,55 +1,41 @@
-import { Keypair } from '@stellar/stellar-sdk'
 import { describe, expect, it } from 'vitest'
-import { signReceipt, type Auction, type Receipt } from '@market/core'
-import { fromText, toText } from './receipts.ts'
+import type { Job } from '@market/core'
 import { shownFrom } from './Round.tsx'
-import { ago, standing } from './words.ts'
+import { ago, countdown, span, standing } from './words.ts'
 
-const auction = (part: Partial<Auction>): Auction => ({
-  id: 3, state: 'open', kind: 'primes', job: '00'.repeat(32), maxPrice: 100_000n, maxSeconds: 60, openedAt: 1000, closesAt: 1020, round: 5n, seconds: 0,
-  bids: [0, 1, 2].map((hostId) => ({ hostId, commitment: new Uint8Array(32), unreadable: false })), ...part,
+const job = (part: Partial<Job>): Job => ({
+  id: 3, state: 'open', client: 'G', openedAt: 1000, round: 5n, deposit: 10n, escrow: 100n,
+  terms: { kind: 'primes', summary: '', details: new Uint8Array(32), replyKey: new Uint8Array(32), lock: 100n, budget: new Uint8Array(32), weights: { price: 50, rating: 30, time: 20 }, closesAt: 1100, maxTime: 600, reviewTime: 600, fallback: true },
+  bids: [0, 1, 2].map((hostId) => ({ hostId, rating: 500, commitment: new Uint8Array(32), standby: true, unreadable: false, tried: false })), ...part,
 })
+const winner = { slot: 2, hostId: 2, price: 5n, time: 60 }
 
-describe('what the site says about an auction', () => {
-  it('follows it from the first bid to the last second', () => {
-    expect(standing(auction({}), 1005)).toBe('Bidding, 15 s left')
-    expect(standing(auction({}), 1030)).toBe('Opening the prices')
-    expect(standing(auction({}), 9999)).toBe('Left open')
-    expect(standing(auction({ state: 'paid', winner: 1, price: 50_000n, seconds: 1 }))).toBe('Paid for 1 second')
-    expect(standing(auction({ state: 'no-winner', bids: [] }))).toBe('Nobody bid')
-    expect(standing(auction({ state: 'forfeited', winner: 1 }))).toBe('Winner did not show up')
+describe('what the site says about a job', () => {
+  it('follows it from the first bid to the end', () => {
+    expect(standing(job({}), 1040)).toBe('Bidding, 60 seconds left')
+    expect(standing(job({}), 1100)).toBe('Opening the bids')
+    expect(standing(job({ bids: [] }), 1100)).toBe('Bidding is over')
+    expect(standing(job({ state: 'paid', winner }))).toBe('Approved and paid')
+    expect(standing(job({ state: 'cancelled', bids: [] }))).toBe('Nobody bid')
   })
 
-  it('lights nobody before there is a winner', () => {
-    const bidding = shownFrom(auction({}), 1005)
-    expect(bidding.winner).toBeUndefined()
-    expect(bidding.left).toEqual({ seconds: 15, of: 20 })
-    expect(shownFrom(auction({}), 1025)).toMatchObject({ winner: undefined, left: undefined, middle: { big: 'Closed' } })
-    expect(shownFrom(auction({ state: 'awarded', winner: 2, price: 1n }), 1025)).toMatchObject({ winner: 2, middle: undefined })
+  it('lights nobody before there is a winner, and then more and more', () => {
+    expect(shownFrom(job({}), 1040)).toMatchObject({ left: { seconds: 60, of: 100 }, middle: { big: '1:00' } })
+    expect(shownFrom(job({}), 1101)).toMatchObject({ middle: { big: 'Closed' } })
+    expect(shownFrom(job({}), 1040).winner).toBeUndefined()
+    const lit = (['working', 'delivered', 'paid'] as const).map((state) => shownFrom(job({ state, winner }), 1200).lit!)
+    expect(lit).toEqual([...lit].sort())
+    expect(lit.at(-1)).toBe(1)
   })
 
-  it('tells how long ago in one unit', () => {
+  it('shows who let the job down when the next one takes over', () => {
+    const bids = job({}).bids.map((b, i) => ({ ...b, tried: i === 0 }))
+    expect(shownFrom(job({ state: 'rematch', bids }), 1200)).toMatchObject({ bids: [{ out: 'let the job down' }, {}, {}], middle: { big: 'Next' } })
+  })
+
+  it('counts time the way people do', () => {
+    expect([span(1), span(90), span(900), span(7200), span(3 * 86_400)]).toEqual(['1 second', '90 seconds', '15 minutes', '2 hours', '3 days'])
+    expect([countdown(9.2), countdown(61), countdown(3 * 3600 + 120)]).toEqual(['10', '1:01', '3 h 2 min'])
     expect([ago(1000, 1030), ago(1000, 1000 + 7200), ago(1000, 1000 + 3 * 86_400)]).toEqual(['just now', '2 h ago', '3 days ago'])
-  })
-})
-
-describe('receipt files', () => {
-  const relay = Keypair.random()
-  const receipt = (channel: string, job: string): Receipt => ({
-    v: 1, channel, job, auction: 1, hostId: 0, seconds: 2, pricePerSec: '50000', amount: '100000', cumulative: '100000', startedAt: 1, endedAt: 3,
-    jobHash: 'ab'.repeat(32), resultHash: 'cd'.repeat(32), outcome: 'done',
-  })
-  const [a, b] = ['CDF2CWDIWYSY7XWTWZGENGCBHZXWGNWCLYPFBZW7WJ3GC4R4WX4ZWFRU', 'CB2LYIWPVNEZ2PDU2A6ZVJRNEET4QZYYRWNSJTNXYGPU54E2DAY3ESJT']
-
-  it('come back as they were saved', () => {
-    const file = { channel: a, receipts: [signReceipt(relay, receipt(a, 'job-1'))] }
-    expect(fromText(toText(file))).toEqual(file)
-    expect(fromText(JSON.stringify(file.receipts))).toEqual(file)
-  })
-
-  it('are refused when they cannot be one channel’s receipts', () => {
-    expect(() => fromText('hello')).toThrow('not JSON')
-    expect(() => fromText('{"receipts":[]}')).toThrow('no receipts')
-    expect(() => fromText(JSON.stringify([a, b].map((c, i) => signReceipt(relay, receipt(c, `job-${i}`)))))).toThrow('more than one channel')
   })
 })

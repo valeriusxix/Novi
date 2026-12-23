@@ -30,8 +30,6 @@ export interface Payment {
 export interface X402Options {
   operator: string
   fetch?: typeof fetch
-  /** Where to look up how long ledgers take. Default: the public testnet Horizon. */
-  horizonUrl?: string
 }
 
 /** Send a request, and pay what it asks for if that is what is expected. */
@@ -48,7 +46,7 @@ async function paid(url: string, body: unknown, payer: Keypair, expected: { payT
 
   // The market's terms are known beforehand, so anything else is refused, whatever the operator asks for.
   const asIs = (r: PaymentRequirements) => r.network === X402_NETWORK && r.payTo === expected.payTo && r.asset === expected.asset && BigInt(r.amount) <= expected.most
-  const scheme = new ExactStellarScheme(createEd25519Signer(payer.secret(), X402_NETWORK), { url: TESTNET.rpcUrl, horizonUrl: opts.horizonUrl })
+  const scheme = new ExactStellarScheme(createEd25519Signer(payer.secret(), X402_NETWORK), { url: TESTNET.rpcUrl, horizonUrl: TESTNET.horizonUrl })
   const wallet = new x402Client().register(X402_NETWORK, scheme)
   wallet.setSpendControls({ allowedAssets: [{ network: X402_NETWORK, asset: expected.asset, maxAmountPerPayment: String(expected.most) }] })
   const client = new x402HTTPClient(wallet)

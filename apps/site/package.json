@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "The market in the browser: live auctions, renting, and checking receipts",
+  "description": "The market in the browser: post jobs, bid, deliver and approve",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -19,6 +19,8 @@
   "dependencies": {
     "@fontsource-variable/spline-sans": "^5.3.1",
     "@fontsource-variable/spline-sans-mono": "^5.3.1",
+    "@market/core": "0.1.0",
+    "@market/sdk": "0.1.0",
     "@stellar/stellar-sdk": "^17.5.0",
     "buffer": "^6.0.3",
     "react": "^19.3.1",

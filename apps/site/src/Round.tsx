@@ -1,48 +1,64 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Auction } from '@market/core'
+import { isOver, type Job } from '@market/core'
 import { MoonPainter, type Body } from './moon.ts'
-import { count, xlm } from './words.ts'
+import { count, countdown, span, xlm } from './words.ts'
 
 /** The contract takes this many bids. */
-const SLOTS = 8
+const SLOTS = 16
 const EASE_MS = 1400
+
+/** Bids take their places on the ring crosswise, so that a few look like a few and not like a queue. */
+const ORDER = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
 
 const ease = (t: number) => 1 - (1 - t) ** 4
 const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 
-/** What is drawn: an auction, or a moment in one. */
+/** What is drawn: a job, or a moment in one. */
 export interface Shown {
-  bids: { hostId: number; unreadable: boolean }[]
+  /** `out` says why a bid is not in the running any more. */
+  bids: { hostId: number; out?: string }[]
   winner?: number
-  forfeited?: boolean
-  /** Seconds of bidding left, and out of how many. */
+  /** How much of the winner is lit, from 0 to 1, and what to say under it. */
+  lit?: number
+  caption?: string
+  /** Seconds left of bidding or of the work, and out of how many. */
   left?: { seconds: number; of: number }
   /** What to say in the middle while nobody has won. */
   middle?: { big: string; small: string }
 }
 
-export function shownFrom(a: Auction, now: number): Shown {
-  const bidding = a.state === 'open' && now < a.closesAt
-  const middle = bidding
-    ? { big: `${Math.ceil(a.closesAt - now)}`, small: 'seconds left to bid' }
-    : a.state === 'open'
-      ? now < a.closesAt + 120
-        ? { big: 'Closed', small: 'waiting for the beacon' }
-        : { big: 'Left open', small: 'the relay never cleared it' }
-      : { big: 'No winner', small: a.bids.length ? 'no bid could be used' : 'nobody bid' }
-  return {
-    bids: a.bids,
-    winner: a.winner,
-    forfeited: a.state === 'forfeited',
-    left: bidding ? { seconds: a.closesAt - now, of: a.closesAt - a.openedAt } : undefined,
-    middle: a.winner === undefined ? middle : undefined,
+const outWhy = (b: Job['bids'][number]) => (b.unreadable ? 'left out' : b.tried ? 'let the job down' : undefined)
+
+export function shownFrom(j: Job, now: number): Shown {
+  const bids = j.bids.map((b) => ({ hostId: b.hostId, out: outWhy(b) }))
+  const winner = j.winner?.hostId
+  if (j.state === 'open') {
+    const left = j.terms.closesAt - now
+    if (left <= 0) return { bids, middle: { big: 'Closed', small: j.bids.length ? 'the beacon opens the bids' : 'nobody bid' } }
+    return { bids, left: { seconds: left, of: j.terms.closesAt - j.openedAt }, middle: { big: countdown(left), small: left < 60 ? 'seconds left to bid' : 'left to bid' } }
   }
+  if (winner === undefined) {
+    if (j.state === 'rematch') return { bids, middle: { big: 'Next', small: 'the next best bid takes over' } }
+    const small = { 'no-winner': 'no bid was within the budget', missed: 'nobody else stood by', cancelled: j.bids.length ? 'the job was called off' : 'nobody bid' }[j.state as string]
+    return { bids, middle: { big: 'No winner', small: small ?? '' } }
+  }
+  const [lit, caption] = {
+    working: [0.42, 'is at work'],
+    delivered: [0.72, 'has delivered'],
+    disputed: [0.3, 'is before the judge'],
+    paid: [1, 'did it and was paid'],
+    refunded: [0.12, 'got it wrong'],
+    split: [0.5, 'got half'],
+  }[j.state as string] ?? [1, 'won']
+  const left = j.state === 'working' && j.dueAt && j.dueAt > now ? { seconds: j.dueAt - now, of: j.winner!.time } : undefined
+  return { bids, winner, lit: lit as number, caption: caption as string, left }
 }
 
 /**
- * One auction as a sky. The ring is the time for bidding, and each bid is a
- * new moon on it: there, but dark. When the prices are opened only the winner
- * is lit. The others stay dark, as their prices do.
+ * One job as a sky. The ring is the time that is left, and each bid is a new
+ * moon on it: there, but dark. When the bids are opened only the winner comes
+ * into the light, and waxes as the job goes on: at work, delivered, paid. The
+ * others stay dark, as their prices do.
  */
 export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boolean; label: string }) {
   const box = useRef<HTMLDivElement>(null)
@@ -82,14 +98,14 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
     const ring = aside ? Math.min(h * 0.37, w * 0.24) : Math.min(h * 0.4, w * 0.36)
     const [cx, cy] = [aside ? w * 0.715 : w / 2, h * 0.5]
     const slot = (i: number, r = ring) => {
-      const angle = (-90 + 22.5 + i * (360 / SLOTS)) * (Math.PI / 180)
+      const angle = (-90 + 11.25 + ORDER[i] * (360 / SLOTS)) * (Math.PI / 180)
       return { x: cx + Math.cos(angle) * r, y: cy + Math.sin(angle) * r, right: Math.cos(angle) }
     }
     return { ring, cx, cy, slot }
   }, [w, h, wide])
 
   const { bids, winner } = shown
-  const key = `${w}x${h}|${bids.map((b) => b.hostId).join()}|${winner ?? ''}|${shown.forfeited ?? ''}`
+  const key = `${w}x${h}|${bids.map((b) => b.hostId).join()}|${winner ?? ''}|${shown.lit ?? ''}`
   useEffect(() => {
     if (!painter.current || !w || !h) return
     const { ring, cx, cy, slot } = place
@@ -97,7 +113,7 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
     const goal = new Map<number, Body>()
     bids.forEach(({ hostId }, i) => {
       const won = hostId === winner
-      goal.set(hostId, won ? { hostId, x: cx, y: cy, r: ring * 0.62, lit: shown.forfeited ? 0.18 : 1, alpha: 1 } : { hostId, ...slot(i), r: ring * 0.15, lit: 0, alpha: 1 })
+      goal.set(hostId, won ? { hostId, x: cx, y: cy, r: ring * 0.62, lit: shown.lit ?? 1, alpha: 1 } : { hostId, ...slot(i), r: ring * 0.115, lit: 0, alpha: 1 })
     })
     const from = new Map<number, Body>()
     for (const [id, to] of goal) from.set(id, known.get(id) ?? { ...to, r: to.r * 0.7, lit: 0, alpha: 0 })
@@ -138,28 +154,28 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
           {plain &&
             bids.map(({ hostId }, i) =>
               hostId === winner ? (
-                <circle key={hostId} cx={place.cx} cy={place.cy} r={place.ring * 0.62} className={shown.forfeited ? 'moon-dark' : 'moon-full'} />
+                <circle key={hostId} cx={place.cx} cy={place.cy} r={place.ring * 0.62} className={(shown.lit ?? 1) < 0.3 ? 'moon-dark' : 'moon-full'} />
               ) : (
-                <circle key={hostId} cx={place.slot(i).x} cy={place.slot(i).y} r={place.ring * 0.15} className="moon-dark" />
+                <circle key={hostId} cx={place.slot(i).x} cy={place.slot(i).y} r={place.ring * 0.115} className="moon-dark" />
               ),
             )}
         </svg>
       )}
       <canvas ref={canvas} hidden={plain} aria-hidden="true" />
       {w > 0 &&
-        bids.map(({ hostId, unreadable }, i) => {
+        bids.map(({ hostId, out }, i) => {
           if (hostId === winner) return null
-          const { x, y, right } = place.slot(i, place.ring * 1.24)
+          const { x, y, right } = place.slot(i, place.ring * 1.19)
           return (
             <span key={hostId} className="moon-name" style={{ left: x, top: y, transform: `translate(${right > 0 ? '0' : '-100%'}, -50%)` }}>
               Host {hostId}
-              {unreadable && <em>left out</em>}
+              {out && <em>{out}</em>}
             </span>
           )
         })}
       {winner !== undefined && w > 0 && (
         <span className="moon-name winner" style={{ left: place.cx, top: place.cy + place.ring * 0.62 + 20 }}>
-          Host {winner} {shown.forfeited ? 'did not show up' : 'won'}
+          Host {winner} {shown.caption}
         </span>
       )}
       {shown.middle && w > 0 && (
@@ -172,33 +188,39 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
   )
 }
 
-export function describe(a: Auction): string {
-  const bids = count(a.bids.length, 'sealed bid')
-  if (a.winner !== undefined) return `Auction ${a.id}: ${bids}. Host ${a.winner} won, at ${xlm(a.price!)} a second.`
-  return `Auction ${a.id}: ${bids}, no winner yet.`
+export function describe(j: Job): string {
+  const bids = count(j.bids.length, 'sealed bid')
+  if (j.winner) return `Job ${j.id}: ${bids}. Host ${j.winner.hostId} won, for ${xlm(j.winner.price)} in ${span(j.winner.time)}.`
+  return `Job ${j.id}: ${bids}, no winner.`
 }
 
-/** Plays a finished auction from its first bid, once, and again on request. */
-export function useReplay(a: Auction | undefined): { shown?: Shown; again: () => void; playing: boolean } {
+/** Plays a finished job from its first bid, once, and again on request. */
+export function useReplay(j: Job | undefined): { shown?: Shown; again: () => void; playing: boolean } {
   const [run, setRun] = useState(0)
   const [step, setStep] = useState(Infinity)
-  const over = a !== undefined && a.winner !== undefined
-  const id = over ? a.id : undefined
+  const over = j !== undefined && isOver(j.state) && j.winner !== undefined
+  const id = over ? j.id : undefined
+  const bids = j?.bids.length ?? 0
+  const steps = bids + 5
   useEffect(() => {
     if (id === undefined || calm()) return setStep(Infinity)
     setStep(0)
-    const steps = a!.bids.length + 3
     let i = 0
     const timer = setInterval(() => {
       setStep(++i)
       if (i >= steps) clearInterval(timer)
-    }, 420)
+    }, 460)
     return () => clearInterval(timer)
   }, [id, run])
-  if (!a || !over) return { again: () => undefined, playing: false }
-  const playing = step < a.bids.length + 3
-  const shown: Shown = playing
-    ? { bids: a.bids.slice(0, step), middle: step <= a.bids.length ? { big: count(step, 'bid'), small: 'sealed, nobody can read them' } : { big: 'Closed', small: 'the beacon opens the prices' } }
-    : shownFrom(a, Date.now() / 1000)
+  if (!j || !over) return { again: () => undefined, playing: false }
+  const playing = step < steps
+  const sealed = { bids: j.bids.slice(0, step).map((b) => ({ hostId: b.hostId })) }
+  const shown: Shown = !playing
+    ? shownFrom(j, Date.now() / 1000)
+    : step <= bids
+      ? { ...sealed, middle: { big: count(step, 'bid'), small: 'sealed, nobody can read them' } }
+      : step <= bids + 1
+        ? { ...sealed, middle: { big: 'Closed', small: 'the beacon opens the bids' } }
+        : shownFrom({ ...j, state: 'working', dueAt: undefined }, 0)
   return { shown, again: () => setRun((n) => n + 1), playing }
 }

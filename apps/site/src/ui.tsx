@@ -36,3 +36,46 @@ export function Fact({ name, children }: { name: string; children: ReactNode }) 
     </div>
   )
 }
+
+/** A host's rating out of 1000, as the contract keeps it, on a scale of five. */
+export function Rating({ of }: { of: number }) {
+  return (
+    <span className="rating" title={`${of} out of 1000`}>
+      <span className="bar">
+        <span style={{ width: `${of / 10}%` }} />
+      </span>
+      <span className="mono">{(of / 200).toFixed(1)}</span>
+    </span>
+  )
+}
+
+export function Field({ label, hint, unit, children }: { label: string; hint?: ReactNode; unit?: string; children: ReactNode }) {
+  return (
+    <label className="labelled">
+      {label}
+      <span className={unit ? 'field' : 'field plain'}>
+        {children}
+        {unit}
+      </span>
+      {hint && <small>{hint}</small>}
+    </label>
+  )
+}
+
+/** One of a few values, as a row of buttons. */
+export function Choice<T extends string | number>({ label, hint, options, value, set }: { label: string; hint?: string; options: [T, string][]; value: T; set: (v: T) => void }) {
+  return (
+    <fieldset className="pick">
+      <legend>{label}</legend>
+      <div>
+        {options.map(([v, text]) => (
+          <label key={v}>
+            <input type="radio" name={label} checked={v === value} onChange={() => set(v)} />
+            <span>{text}</span>
+          </label>
+        ))}
+      </div>
+      {hint && <small>{hint}</small>}
+    </fieldset>
+  )
+}

@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import { AuctionPage } from './AuctionPage.tsx'
 import { NAME, REPO } from './config.ts'
+import { JobPage } from './JobPage.tsx'
 import { MarketPage } from './MarketPage.tsx'
-import { ReceiptsPage } from './ReceiptsPage.tsx'
-import { RentPage } from './RentPage.tsx'
+import { PostPage } from './PostPage.tsx'
+import { WorkPage } from './WorkPage.tsx'
 
-/** `#/rent`, `#/auction/12`, and so on. Anything else that starts with # is a place on the market page. */
+/** `#/post`, `#/job/12`, and so on. Anything else that starts with # is a place on the market page. */
 function useRoute(): string {
   const read = () => location.hash.replace(/^#/, '')
   const [route, setRoute] = useState(read)
@@ -14,24 +14,28 @@ function useRoute(): string {
     addEventListener('hashchange', follow)
     return () => removeEventListener('hashchange', follow)
   }, [])
-  const page = route.startsWith('/') ? route : '/'
   useEffect(() => {
     if (route.startsWith('/')) scrollTo(0, 0)
     else if (route) document.getElementById(route)?.scrollIntoView()
   }, [route])
-  return page
+  return route.startsWith('/') ? route : '/'
 }
 
 const LINKS = [
-  ['#auctions', 'Auctions'],
+  ['#jobs', 'Jobs'],
   ['#hosts', 'Hosts'],
   ['#how', 'How it works'],
-  ['#/receipts', 'Check receipts'],
+  ['#/work', 'Bid for work'],
 ]
 
 export function App() {
   const page = useRoute()
-  const auction = page.match(/^\/auction\/(\d+)$/)?.[1]
+  const job = page.match(/^\/job\/(\d+)$/)?.[1]
+  const links = LINKS.map(([href, text]) => (
+    <a key={href} href={href}>
+      {text}
+    </a>
+  ))
   return (
     <>
       <header className="top">
@@ -42,15 +46,9 @@ export function App() {
           </svg>
           {NAME}
         </a>
-        <nav className="links">
-          {LINKS.map(([href, text]) => (
-            <a key={href} href={href}>
-              {text}
-            </a>
-          ))}
-        </nav>
-        <a className="button small" href="#/rent">
-          Rent compute
+        <nav className="links">{links}</nav>
+        <a className="button small" href="#/post">
+          Post a job
         </a>
         <details className="menu" key={page} onClick={(e) => (e.target as HTMLElement).tagName === 'A' && e.currentTarget.removeAttribute('open')}>
           <summary aria-label="Menu">
@@ -58,20 +56,12 @@ export function App() {
               <path d="M3 7h14M3 13h14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
             </svg>
           </summary>
-          <nav>
-            {LINKS.map(([href, text]) => (
-              <a key={href} href={href}>
-                {text}
-              </a>
-            ))}
-          </nav>
+          <nav>{links}</nav>
         </details>
       </header>
-      <main>
-        {auction ? <AuctionPage key={auction} id={Number(auction)} /> : page === '/rent' ? <RentPage /> : page === '/receipts' ? <ReceiptsPage /> : <MarketPage />}
-      </main>
+      <main>{job ? <JobPage key={job} id={Number(job)} /> : page === '/post' ? <PostPage /> : page === '/work' ? <WorkPage /> : <MarketPage />}</main>
       <footer>
-        <p>Runs on Stellar testnet with play money. Hardware checks are mocked, and nothing here has been audited.</p>
+        <p>Runs on Stellar testnet with play money. The judge and the hardware checks are stand-ins, and nothing here has been audited.</p>
         <a href={REPO} target="_blank" rel="noreferrer">
           Source code
         </a>

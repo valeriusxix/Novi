@@ -1,32 +1,56 @@
-import { stroopsToXlm, type Auction } from '@market/core'
+import { stroopsToXlm, type Job } from '@market/core'
 
 export const xlm = (stroops: bigint | string) => `${stroopsToXlm(BigInt(stroops))} XLM`
 
 export const short = (id: string, n = 4) => `${id.slice(0, n)}…${id.slice(-n)}`
 
-const KINDS: Record<string, string> = { primes: 'Count primes', hash: 'SHA-256 chain', generate: 'Language model' }
+const KINDS: Record<string, string> = { primes: 'Prime count', hash: 'Hash chain', generate: 'Text generation', custom: 'Custom work' }
 export const kindName = (kind: string) => KINDS[kind] ?? kind
 
 export const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 
-/** Where an auction stands, in a few words. */
-export function standing(a: Auction, now = Date.now() / 1000): string {
-  switch (a.state) {
+/** A length of time in the unit people would use. */
+export function span(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 120) return count(s, 'second')
+  if (s < 7200) return count(Math.round(s / 60), 'minute')
+  if (s < 2 * 86_400) return count(Math.round(s / 3600), 'hour')
+  return count(Math.round(s / 86_400), 'day')
+}
+
+/** 59 s, 12:04, 3 h 20 min: for a clock that counts down. */
+export function countdown(seconds: number): string {
+  const s = Math.max(0, Math.ceil(seconds))
+  if (s < 60) return `${s}`
+  if (s < 3600) return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`
+}
+
+/** Where a job stands, in a few words. */
+export function standing(j: Job, now = Date.now() / 1000): string {
+  switch (j.state) {
     case 'open':
-      if (now < a.closesAt) return `Bidding, ${Math.ceil(a.closesAt - now)} s left`
-      return now < a.closesAt + 120 ? 'Opening the prices' : 'Left open'
-    case 'awarded':
-      return 'Won, not started'
-    case 'accepted':
-      return 'Running'
+      return now < j.terms.closesAt ? `Bidding, ${span(j.terms.closesAt - now)} left` : j.bids.length ? 'Opening the bids' : 'Bidding is over'
+    case 'working':
+      return 'Being worked on'
+    case 'delivered':
+      return 'Delivered, to be approved'
+    case 'disputed':
+      return 'With the judge'
+    case 'rematch':
+      return 'Going to the next best bid'
     case 'paid':
-      return `Paid for ${count(a.seconds, 'second')}`
-    case 'unpaid':
-      return 'Won, never paid for'
+      return 'Approved and paid'
     case 'no-winner':
-      return a.bids.length ? 'No bid could be used' : 'Nobody bid'
-    case 'forfeited':
-      return 'Winner did not show up'
+      return 'No bid within the budget'
+    case 'missed':
+      return 'Deadline missed'
+    case 'cancelled':
+      return j.bids.length ? 'Called off' : 'Nobody bid'
+    case 'refunded':
+      return 'Refunded by the judge'
+    case 'split':
+      return 'Split, no verdict'
   }
 }
 
@@ -39,4 +63,9 @@ export function ago(unixSeconds: number, now = Date.now() / 1000): string {
 }
 
 export const clock = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-export const day = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })
+export const day = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' })
+
+export const sentence = (s: string) => {
+  const t = s.charAt(0).toUpperCase() + s.slice(1)
+  return /[.!?]$/.test(t) ? t : `${t}.`
+}

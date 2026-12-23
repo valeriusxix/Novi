@@ -7,10 +7,10 @@ export const NAME = 'Compute market'
 export const MARKET = env.VITE_MARKET_CONTRACT ?? 'CDT7SNOKUVBFPYQN2SWZGOYM4J2UEE52ZVMIEDDBDE22JN4JGNKPUWT4'
 
 /**
- * The relay that opens auctions. Without one the site shows the market but cannot rent.
+ * The operator's server, for paying over x402. Without one the site sends its own transactions.
  * Its address also has to be in connect-src in vercel.json, or browsers will not call it.
  */
-export const RELAY_URL = (env.VITE_MARKET_RELAY_URL ?? '').replace(/\/$/, '')
+export const OPERATOR_URL = (env.VITE_MARKET_OPERATOR_URL ?? '').replace(/\/$/, '')
 
 export const REPO = 'https://github.com/valeriusxix/cella-market'
 

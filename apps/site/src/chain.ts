@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { nativeToScVal, scValToNative } from '@stellar/stellar-sdk'
-import { MarketContract, rpcServer, type Auction, type MarketHost } from '@market/core'
+import { isOver, MarketContract, rpcServer, type Job, type MarketConfig, type MarketHost } from '@market/core'
 import { IS_LOCAL, MARKET } from './config.ts'
 
 export const server = rpcServer()
@@ -10,77 +10,90 @@ export interface Live<T> {
   data?: T
   /** The last read failed. What was read before that is still in `data`. */
   failed: boolean
+  /** Read it again now. */
+  again: () => void
 }
 
 /** Reads something again and again while the page is being looked at. */
 export function useLive<T>(read: () => Promise<T>, everyMs: (data?: T) => number, key: unknown = ''): Live<T> {
-  const [state, setState] = useState<Live<T>>({ failed: false })
+  const [state, setState] = useState<{ data?: T; failed: boolean }>({ failed: false })
   const latest = useRef({ read, everyMs })
   latest.current = { read, everyMs }
+  const wake = useRef(() => {})
   useEffect(() => {
-    let stopped = false
+    let run = 0
     let timer: ReturnType<typeof setTimeout>
     let data: T | undefined
     setState({ failed: false })
-    const tick = async () => {
-      if (!document.hidden) {
+    const tick = async (mine: number) => {
+      if (!document.hidden || data === undefined) {
         try {
           data = await latest.current.read()
-          if (!stopped) setState({ data, failed: false })
+          if (mine === run) setState({ data, failed: false })
         } catch (e) {
           console.warn(e)
-          if (!stopped) setState({ data, failed: true })
+          if (mine === run) setState({ data, failed: true })
         }
       }
-      if (!stopped) timer = setTimeout(tick, latest.current.everyMs(data))
+      if (mine === run) timer = setTimeout(tick, latest.current.everyMs(data), mine)
     }
-    void tick()
+    wake.current = () => {
+      clearTimeout(timer)
+      void tick(++run)
+    }
+    wake.current()
     return () => {
-      stopped = true
+      run = -1
       clearTimeout(timer)
     }
   }, [key])
-  return state
+  return { ...state, again: () => wake.current() }
 }
 
-/** Something is about to change: hosts are bidding, or a result is due. */
-export const isLive = (a: Auction, now = Date.now() / 1000) => (a.state === 'open' && now < a.closesAt + 120) || a.state === 'awarded' || a.state === 'accepted'
+/** Something is about to change, so it is worth looking often. */
+export function isLive(j: Job, now = Date.now() / 1000): boolean {
+  if (isOver(j.state)) return false
+  if (j.state === 'open') return j.terms.closesAt - now < 900
+  return j.state === 'rematch' || (j.dueAt ?? 0) - now < 900
+}
 
-export const useAuctions = () => useLive(() => market.recent(20), (list) => (list?.some((a) => isLive(a)) ? 2500 : 6000))
+const pace = (j: Job) => (isLive(j) ? 2000 : 15_000)
 
-export const useAuction = (id: number | undefined) =>
-  useLive(async () => (id === undefined ? undefined : market.auction(id)), (a) => (a && isLive(a) ? 1500 : 15_000), id)
-
+export const useJobs = () => useLive(() => market.recent(20), (list) => (list?.some((j) => isLive(j)) ? 3000 : 10_000))
+export const useJob = (id: number) => useLive(() => market.job(id), (j) => (j ? pace(j) : 4000), id)
 export const useHosts = () => useLive<MarketHost[]>(() => market.hosts(), () => 20_000)
+export const useConfig = () => useLive<MarketConfig>(() => market.config(), () => 3_600_000)
 
-/** Something that happened in an auction, and the transaction that did it. */
+/** Something that happened to a job, and the transaction that did it. */
 export interface Step {
   what: string
   hostId?: number
+  data: Record<string, unknown>
   /** Unix seconds. */
   at: number
   tx: string
 }
 
-/** An auction is over within this many ledgers, a job of an hour included. */
-const AUCTION_LEDGERS = 1500
 const LEDGER_SECONDS = IS_LOCAL ? 1 : 5
+/** The RPC looks through this many ledgers at a time. */
+const SPAN = 10_000
 
-/** The transactions of an auction. The RPC keeps them for about a week, so there may be none. */
-export async function auctionSteps(a: Auction): Promise<Step[]> {
+/** The transactions of a job. The RPC keeps them for about a week, so there may be none. */
+export async function jobSteps(j: Job): Promise<Step[]> {
   const { latestLedger, oldestLedger } = await server.getHealth()
   // When a ledger closed is only roughly known from here, so start a little early.
-  const age = Date.now() / 1000 - a.openedAt
-  const startLedger = Math.max(oldestLedger + 1, latestLedger - Math.ceil((age / LEDGER_SECONDS) * 1.1) - 20)
-  const endLedger = Math.min(latestLedger + 1, startLedger + AUCTION_LEDGERS + Math.ceil((age / LEDGER_SECONDS) * 0.2))
-  if (endLedger <= startLedger) return []
-  const topics = [['*', nativeToScVal(a.id, { type: 'u32' }).toXdr('base64')]]
-  const { events } = await server.getEvents({ startLedger, endLedger, filters: [{ type: 'contract', contractIds: [MARKET], topics }], limit: 100 })
-  return events
+  const age = Date.now() / 1000 - j.openedAt
+  const first = Math.max(oldestLedger + 1, latestLedger - Math.ceil((age / LEDGER_SECONDS) * 1.1) - 20)
+  const topics = [['*', nativeToScVal(j.id, { type: 'u32' }).toXdr('base64')]]
+  const spans = Array.from({ length: Math.min(12, Math.ceil((latestLedger + 1 - first) / SPAN)) }, (_, i) => first + i * SPAN)
+  const pages = await Promise.all(
+    spans.map((startLedger) => server.getEvents({ startLedger, endLedger: Math.min(latestLedger + 1, startLedger + SPAN), filters: [{ type: 'contract', contractIds: [MARKET], topics }], limit: 100 })),
+  )
+  return pages
+    .flatMap((p) => p.events)
     .map((e) => {
-      const data = scValToNative(e.value) as Record<string, unknown> | null
-      const hostId = data?.host_id ?? data?.winner
-      return { what: String(scValToNative(e.topic[0])), hostId: hostId === undefined ? undefined : Number(hostId), at: Date.parse(e.ledgerClosedAt) / 1000, tx: e.txHash }
+      const data = (scValToNative(e.value) ?? {}) as Record<string, unknown>
+      return { what: String(scValToNative(e.topic[0])), hostId: data.host_id === undefined ? undefined : Number(data.host_id), data, at: Date.parse(e.ledgerClosedAt) / 1000, tx: e.txHash }
     })
-    .filter((s) => !s.what.startsWith('host_')) // those count hosts, not auctions
+    .filter((s) => !s.what.startsWith('host_') || s.what === 'host_let_down') // the others count hosts, not jobs
 }

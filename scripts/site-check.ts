@@ -1,8 +1,8 @@
 /**
- * Opens the site in a real browser, as it will be served, and rents a job there:
- * the market page, an auction, the whole rental, and the check of its receipts.
- * Works on the market that the setup script made, with a relay of its own.
- * Pictures go to .market/e2e.
+ * Opens the site in a real browser, as it will be served, and has two jobs done
+ * there: one that the demo hosts do, and one in words, which this browser posts
+ * as a client, wins as a host, delivers and approves. Works on the market that
+ * the setup script made, with an operator of its own. Pictures go to .market/e2e.
  *
  *   WEBDRIVER               the driver to start (default: chromedriver, as GitHub's machines have it)
  *   WEBDRIVER_CAPABILITIES  what to ask it for, as JSON (default: Chrome without a window)
@@ -13,7 +13,7 @@ import { envOr, TESTNET } from '@market/core'
 import { ROOT, sleep, start, startScript, stopAll, until } from './lib/processes.ts'
 import { load, serverSettings } from './lib/state.ts'
 
-const [RELAY, SITE, DRIVER] = [8787, 4173, 4460]
+const [OPERATOR, SITE, DRIVER] = [8787, 4173, 4460]
 const OUT = `${ROOT}.market/e2e/`
 const settings = serverSettings(load())
 const vite = [process.execPath, 'node_modules/vite/bin/vite.js']
@@ -45,53 +45,104 @@ async function main() {
   mkdirSync(OUT, { recursive: true })
   const env = {
     VITE_MARKET_CONTRACT: settings.MARKET_CONTRACT,
-    VITE_MARKET_RELAY_URL: `http://127.0.0.1:${RELAY}`,
+    VITE_MARKET_OPERATOR_URL: `http://127.0.0.1:${OPERATOR}`,
     ...(TESTNET.rpcUrl.startsWith('http:') && { VITE_MARKET_RPC_URL: TESTNET.rpcUrl, VITE_MARKET_FRIENDBOT_URL: TESTNET.friendbotUrl, VITE_MARKET_BEACON: process.env.MARKET_BEACON! }),
   }
   execFileSync(vite[0], [vite[1], 'build', 'apps/site'], { cwd: ROOT, env: { ...process.env, ...env }, stdio: 'inherit' })
   start('site', [...vite, 'preview', 'apps/site', '--port', String(SITE), '--strictPort'], env)
-  startScript('relay', 'apps/relay/src/serve.ts', { ...settings, PORT: String(RELAY) })
+  startScript('server', 'apps/operator/src/serve.ts', { ...settings, PORT: String(OPERATOR), MARKET_STATE_DIR: 'none' })
   await until('the site', () => fetch(`http://localhost:${SITE}`).then((r) => r.ok))
-  await until('the hosts', async () => ((await (await fetch(`http://127.0.0.1:${RELAY}/info`)).json()) as { hostsOnline: number }).hostsOnline > 1, 120)
+  await until('the operator', () => fetch(`http://127.0.0.1:${OPERATOR}/health`).then((r) => r.ok), 120)
 
   const page = await openBrowser()
-  /** Wait for words on the page. Fails with what is there instead. */
-  const see = async (words: RegExp, seconds = 60) => {
-    const read = () => page.js<string>('return document.body.innerText')
-    await until(`"${words.source}" on the page`, async () => words.test(await read()), seconds).catch(async (e) => {
+  const read = () => page.js<string>('return document.body.innerText')
+  /** Wait for something. If it does not come, say what the page has instead. */
+  const wait = (what: string, there: () => Promise<boolean>, seconds: number) =>
+    until(what, there, seconds).catch(async (e) => {
       await page.picture('failed')
       throw new Error(`${e.message}. The page says:\n${await read()}`)
     })
+  const see = async (words: RegExp, seconds = 60) => {
+    await wait(`"${words.source}" on the page`, async () => words.test(await read()), seconds)
     console.log(`  the page shows "${words.source}"`)
   }
-  const press = (words: string) => page.js(`[...document.querySelectorAll('button, a')].find((x) => x.innerText.trim() === ${JSON.stringify(words)}).click()`)
+  /** Press the button, link or choice with these words. */
+  const press = async (words: string) => {
+    const there = () => page.js<boolean>(`const x = [...document.querySelectorAll('main button, main a, main label')].find((x) => x.innerText.trim() === ${JSON.stringify(words)} && !x.disabled); x?.click(); return !!x`)
+    await wait(`"${words}" to press`, there, 90)
+  }
+  /** Fill in the field with this label. */
+  const fill = (label: string, value: string) =>
+    page.js(`const field = [...document.querySelectorAll('.labelled')].find((x) => x.innerText.trim().startsWith(${JSON.stringify(label)})).querySelector('input, textarea')
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, ${JSON.stringify(value)})
+      field.dispatchEvent(new Event('input', { bubbles: true }))`)
+  /** Wait to be sent to the page of a new job, and return its address. */
+  const atJob = () => until('the page of the job', async () => /#\/job\/\d+$/.exec(await page.js<string>('return location.href'))?.[0], 120)
 
-  console.log('Rent a job')
-  await page.go('#/rent')
-  await until('the form', () => page.js<boolean>(`return !document.querySelector('form button').disabled`))
-  await press('Put it up for auction')
-  await see(/5 sealed bids so far/, 90)
+  console.log('Post a job for the demo hosts')
+  await page.go('#/post')
+  await page.picture('post')
+  await press('Seal and post it')
+  const machines = await atJob()
+
+  console.log('Post one in words')
+  await page.go('#/post')
+  await press('Something else')
+  await fill('The job in full', 'Write one sentence about why the Moon has phases.')
+  await fill('What everyone may know', 'One sentence about astronomy.')
+  await press('Seal and post it')
+  const inWords = await atJob()
+
+  console.log('Bid for that one, as a host')
+  await page.go('#/work')
+  await fill('Your name as a host', 'Browser')
+  await fill('What you work with', 'A keyboard')
+  await press('Join as a host')
+  await see(/You are[\s\S]*Browser/, 90)
+  // The browser is the client of this job, and nobody bids for a job of their own. So as a client it steps back for a moment.
+  const swap = (name: string) => page.js(`const k = Object.keys(localStorage).find((x) => x.startsWith('market/')); const v = JSON.parse(localStorage.getItem(k)); ${name}; localStorage.setItem(k, JSON.stringify(v))`)
+  await swap('v.away = v.client; delete v.client')
+  await page.go('')
+  await page.go(inWords)
+  await see(/Bid for this job/)
+  await fill('Your price', '1.2')
+  await fill('The time you need', '5')
+  await press('Seal the bid')
+  await see(/Your bid is in/, 90)
+
+  console.log('Follow the first job')
+  await swap('v.client = v.away; delete v.away')
+  await page.go('')
+  await page.go(machines)
   await page.picture('bidding')
-  await see(/Host \d won[\s\S]*Done/, 90)
+  await see(/The result is in[\s\S]*"primes": 11078937/, 180)
   await sleep(2000)
-  await page.picture('rented')
-  console.log('Close, and check the receipts')
-  await press('Close and check the receipts')
-  await see(/Every receipt matches the chain/, 120)
-  await press('See the receipts')
-  await see(/Check receipts[\s\S]*Every receipt matches the chain/)
-  await page.picture('receipts')
+  await page.picture('delivered')
+  await press('Approve and pay ' + (await page.js<string>(`return [...document.querySelectorAll('button')].map((b) => b.innerText).find((t) => t.startsWith('Approve')).slice(16)`)))
+  await see(/You approved this result[\s\S]*is paid, with 5 stars/, 120)
+
+  console.log('Do the second one, and approve it')
+  await swap('v.away = v.client; delete v.client')
+  await page.go('')
+  await page.go(inWords)
+  await see(/You won. This is the job[\s\S]*why the Moon has phases/, 150)
+  await page.picture('won')
+  await fill('Your result', 'We see the half that the Sun lights from a new side each night.')
+  await press('Deliver it')
+  await see(/You delivered/, 90)
+  await swap('v.client = v.away; delete v.away')
+  await page.go('')
+  await page.go(inWords)
+  await see(/The result is in[\s\S]*from a new side each night/, 60)
+  await press('Approve and pay 1.2 XLM')
+  await see(/Approved and paid/, 90)
 
   console.log('Look at the market')
   await page.go('')
-  await see(/Latest auctions[\s\S]*Paid for \d+ second/)
-  await sleep(6000)
+  await see(/Latest jobs[\s\S]*Approved and paid[\s\S]*Hosts/)
+  await sleep(7000)
   await page.picture('market')
-  const newest = await page.js<string>(`return document.querySelector('#auctions tbody a').getAttribute('href')`)
-  await page.go(newest)
-  await see(/Every transaction[\s\S]*wins, and the contract checks the proof[\s\S]*is paid/, 90)
-  await page.picture('auction')
-  console.log('The site works, from an empty wallet to checked receipts.')
+  console.log('The site works, from an empty browser to two jobs that are done and paid.')
 }
 
 try {

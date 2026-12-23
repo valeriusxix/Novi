@@ -117,7 +117,7 @@ struct Wallet {
     address: String,
 }
 
-fn open_wallet(
+fn open_account(
     label: &str,
     secret: &str,
     dir: &Path,
@@ -191,7 +191,7 @@ fn main() -> Res<()> {
     let prover = ProverHandle::from(LocalProver::from_artifacts(&[(stem, artifacts)])?);
 
     // 1. Sender deposits into the shielded pool. The note is worth `deposit`; the fee comes on top.
-    let sender = open_wallet("sender", &from_secret, &dir, &config, &pool_cfg, prover.clone())?;
+    let sender = open_account("sender", &from_secret, &dir, &config, &pool_cfg, prover.clone())?;
     let fee = u128::from(sender.pool.fee()?);
     // Steps 2 and 3 each pay the fee out of what they move.
     let sent = deposit.checked_sub(fee).filter(|v| *v > fee).ok_or("the deposit does not cover the pool fees")?;
@@ -205,7 +205,7 @@ fn main() -> Res<()> {
     step("deposit", json!({ "from": sender.address, "amount": deposit.to_string(), "fee": fee.to_string(), "tx": dep.tx_hash }));
 
     // 2. Sender privately transfers the note to the receiver's privacy keys.
-    let receiver = open_wallet("receiver", &to_secret, &dir, &config, &pool_cfg, prover)?;
+    let receiver = open_account("receiver", &to_secret, &dir, &config, &pool_cfg, prover)?;
     let (note_key, enc_key) = receiver.account.privacy_keys()?;
     let receiver_had = balance(&receiver)?;
     wait_arrival(&sender, had, deposit, "sender")?;
