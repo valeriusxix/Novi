@@ -4,15 +4,15 @@
  * end-to-end run as on testnet. Needs Rust and no internet.
  *
  *   npm run local            set up, run everything end to end, stop
- *   npm run local -- --browser  the same, and then rent through the site in a browser (see site-check.ts)
- *   npm run local -- --site  set up, then keep a relay, five hosts and the site running
+ *   npm run local -- --browser  the same, and then have a job done through the site in a browser (see site-check.ts)
+ *   npm run local -- --site  set up, then keep the operator, five hosts, the judge and the site running
  *   npm run local -- --stay  set up and keep only the network running
  */
 import { execFileSync } from 'node:child_process'
 import { rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { LocalBeacon } from '../packages/core/src/index.ts'
+import { LocalBeacon } from '@market/core'
 import { ROOT, start, startScript, stopAll, until } from './lib/processes.ts'
 
 const RPC_PORT = 8000
@@ -39,8 +39,9 @@ Object.assign(process.env, {
   MARKET_FRIENDBOT_URL: `http://127.0.0.1:${RPC_PORT}/friendbot`,
   MARKET_BEACON: JSON.stringify(beacon.info([`http://127.0.0.1:${(beaconServer.address() as AddressInfo).port}`])),
   MARKET_STATE: 'local',
+  MARKET_HORIZON_URL: `http://127.0.0.1:${RPC_PORT}`,
   MARKET_STATE_DIR: 'none',
-  MARKET_WINDOW_SECONDS: '10',
+  MARKET_E2E_WINDOW: '15',
   MARKET_E2E_FUND: 'plain', // the private pool is on testnet
 })
 rmSync(`${ROOT}.market/local.json`, { force: true }) // the network starts empty
@@ -63,10 +64,10 @@ try {
   await run('setup', 'scripts/setup.ts')
   if (process.argv.includes('--site')) {
     const settings = serverSettings(load())
-    startScript('relay', 'apps/relay/src/serve.ts', { ...settings, PORT: '8787' })
+    startScript('server', 'apps/operator/src/serve.ts', { ...settings, PORT: '8787' })
     start('site', [process.execPath, 'node_modules/vite/bin/vite.js', 'apps/site'], {
       VITE_MARKET_CONTRACT: settings.MARKET_CONTRACT,
-      VITE_MARKET_RELAY_URL: 'http://127.0.0.1:8787',
+      VITE_MARKET_OPERATOR_URL: 'http://127.0.0.1:8787',
       VITE_MARKET_RPC_URL: process.env.MARKET_RPC_URL!,
       VITE_MARKET_FRIENDBOT_URL: process.env.MARKET_FRIENDBOT_URL!,
       VITE_MARKET_BEACON: process.env.MARKET_BEACON!,

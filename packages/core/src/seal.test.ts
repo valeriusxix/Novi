@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { Beacon, checkRound, LocalBeacon, QUICKNET, roundAt, roundTime } from './beacon.ts'
-import { bidCommitment, BOX_BYTES, checkEvidence, isSignedProperly, openBid, sealBid, sealKeyFrom, type BidContext } from './seal.ts'
+import { BOX_BYTES, checkEvidence, CLIENT, commitTo, isSignedProperly, openOffer, sealKeyFrom, sealOffer, type SealContext } from './seal.ts'
 
 const beacon = new LocalBeacon(1_700_000_000, 3)
-const relay = sealKeyFrom(new Uint8Array(32).fill(1))
-const to = { relay: relay.publicKey, beacon }
-const ctx: BidContext = { tag: new Uint8Array(32).fill(7).fill(0, 0, 1), hostId: 4, round: 1000n }
+const operator = sealKeyFrom(new Uint8Array(32).fill(1))
+const to = { operator: operator.publicKey, beacon }
+const ctx: SealContext = { tag: new Uint8Array(32).fill(7).fill(0, 0, 1), who: 4, round: 1000n }
 const signature = beacon.signature(ctx.round)!
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')
 const changed = (b: Uint8Array, at: number) => {
@@ -53,68 +53,82 @@ describe('the beacon', () => {
   })
 })
 
-describe('sealed prices', () => {
-  it('open for the relay once the round is out', () => {
-    const bid = sealBid(123_456n, ctx, to)
+describe('sealed offers', () => {
+  it('open for the operator once the round is out', () => {
+    const bid = sealOffer({ price: 123_456n, time: 60 }, ctx, to)
     expect(bid.box.length).toBe(BOX_BYTES)
-    const res = openBid(bid, ctx, relay, signature)
+    const res = openOffer(bid, ctx, operator, signature)
     if (!('opened' in res)) throw new Error('did not open')
-    expect(res.opened.price).toBe(123_456n)
-    expect(hex(bidCommitment(ctx, res.opened))).toBe(hex(bid.commitment))
+    expect(res.opened).toMatchObject({ price: 123_456n, time: 60 })
+    expect(hex(commitTo(ctx, res.opened))).toBe(hex(bid.commitment))
     // The same price looks different every time.
-    expect(hex(sealBid(123_456n, ctx, to).commitment)).not.toBe(hex(bid.commitment))
-    expect(() => sealBid(1n << 64n, ctx, to)).toThrow()
+    expect(hex(sealOffer({ price: 123_456n, time: 60 }, ctx, to).commitment)).not.toBe(hex(bid.commitment))
+    expect(() => sealOffer({ price: 1n << 64n, time: 60 }, ctx, to)).toThrow()
+    for (const time of [-1, 1.5, 2 ** 32]) expect(() => sealOffer({ price: 1n, time }, ctx, to)).toThrow()
   })
 
   it('stay shut without either key', () => {
-    const bid = sealBid(5n, ctx, to)
-    // The relay before the round is out: all it has is earlier signatures.
-    expect(openBid(bid, ctx, relay, beacon.signature(999n)!)).toHaveProperty('evidence')
+    const bid = sealOffer({ price: 5n, time: 60 }, ctx, to)
+    // The operator before the round is out: all it has is earlier signatures.
+    expect(openOffer(bid, ctx, operator, beacon.signature(999n)!)).toHaveProperty('evidence')
     // Everyone else after it is out.
-    expect(openBid(bid, ctx, sealKeyFrom(new Uint8Array(32).fill(2)), signature)).toHaveProperty('evidence')
+    expect(openOffer(bid, ctx, sealKeyFrom(new Uint8Array(32).fill(2)), signature)).toHaveProperty('evidence')
   })
 
   it('are good for one host in one auction', () => {
-    const bid = sealBid(5n, ctx, to)
-    for (const other of [{ ...ctx, hostId: 5 }, { ...ctx, tag: changed(ctx.tag, 9) }, { ...ctx, round: 1001n }]) {
+    const bid = sealOffer({ price: 5n, time: 60 }, ctx, to)
+    for (const other of [{ ...ctx, who: 5 }, { ...ctx, tag: changed(ctx.tag, 9) }, { ...ctx, round: 1001n }]) {
       expect(isSignedProperly(bid, other)).toBe(false)
     }
-    for (const at of [0, 100, 130, 182, 190, 240]) expect(isSignedProperly({ ...bid, box: changed(bid.box, at) }, ctx)).toBe(false)
+    for (const at of [0, 100, 130, 186, 190, 240]) expect(isSignedProperly({ ...bid, box: changed(bid.box, at) }, ctx)).toBe(false)
     expect(isSignedProperly({ ...bid, commitment: changed(bid.commitment, 31) }, ctx)).toBe(false)
+  })
+})
+
+describe("a client's budget", () => {
+  it('is sealed like a bid, and its commitment stands on its own', () => {
+    const budget = { ...ctx, who: CLIENT }
+    const sealed = sealOffer({ price: 900n, time: 0 }, budget, to)
+    const res = openOffer(sealed, budget, operator, signature)
+    if (!('opened' in res)) throw new Error('did not open')
+    expect(res.opened.price).toBe(900n)
+    // The proof takes it without a tag. What ties it to its job is the box, which does not open for another one.
+    expect(hex(commitTo({ tag: new Uint8Array(32), who: CLIENT }, res.opened))).toBe(hex(sealed.commitment))
+    expect(isSignedProperly(sealed, { ...budget, tag: changed(ctx.tag, 9) })).toBe(false)
   })
 })
 
 describe('evidence that a bid cannot be opened', () => {
   /** Properly signed by whoever made it, but locked with some other beacon's key, so this one's signature does not open it. */
-  const badBid = () => sealBid(5n, ctx, { relay: relay.publicKey, beacon: new LocalBeacon(1, 3) })
+  const badBid = () => sealOffer({ price: 5n, time: 60 }, ctx, { operator: operator.publicKey, beacon: new LocalBeacon(1, 3) })
 
   it('convinces everyone', () => {
     const bid = badBid()
     expect(isSignedProperly(bid, ctx)).toBe(true)
-    const res = openBid(bid, ctx, relay, signature)
+    const res = openOffer(bid, ctx, operator, signature)
     if (!('evidence' in res)) throw new Error('opened')
-    expect(checkEvidence(bid, ctx, relay.publicKey, signature, res.evidence)).toBe(true)
+    expect(checkEvidence(bid, ctx, operator.publicKey, signature, res.evidence)).toBe(true)
     // Only with the secret that belongs to that box.
-    expect(checkEvidence(bid, ctx, relay.publicKey, signature, { ...res.evidence, proof: changed(res.evidence.proof, 40) })).toBe(false)
-    expect(checkEvidence(bid, ctx, relay.publicKey, signature, { shared: relay.publicKey, proof: res.evidence.proof })).toBe(false)
-    expect(checkEvidence(bid, ctx, relay.publicKey, signature, { shared: new Uint8Array(32), proof: new Uint8Array(64) })).toBe(false)
+    expect(checkEvidence(bid, ctx, operator.publicKey, signature, { ...res.evidence, proof: changed(res.evidence.proof, 40) })).toBe(false)
+    expect(checkEvidence(bid, ctx, operator.publicKey, signature, { shared: operator.publicKey, proof: res.evidence.proof })).toBe(false)
+    expect(checkEvidence(bid, ctx, operator.publicKey, signature, { shared: new Uint8Array(32), proof: new Uint8Array(64) })).toBe(false)
   })
 
   it('cannot be made for a good bid', () => {
-    const good = sealBid(5n, ctx, to)
+    const good = sealOffer({ price: 5n, time: 60 }, ctx, to)
     // The honest secret opens it, so it proves the opposite.
-    const res = openBid(good, ctx, relay, beacon.signature(999n)!)
+    const res = openOffer(good, ctx, operator, beacon.signature(999n)!)
     if (!('evidence' in res)) throw new Error('opened')
-    expect(checkEvidence(good, ctx, relay.publicKey, signature, res.evidence)).toBe(false)
+    expect(checkEvidence(good, ctx, operator.publicKey, signature, res.evidence)).toBe(false)
   })
 
   it('gives nothing away about a bid that somebody else copied from', () => {
-    const victim = sealBid(5n, ctx, to)
-    const thief = { ...ctx, hostId: 9 }
-    // Host 9 sends host 4's box as its own, hoping the relay publishes the secret it shares with it.
-    const res = openBid(victim, thief, relay, signature)
+    const victim = sealOffer({ price: 5n, time: 60 }, ctx, to)
+    const thief = { ...ctx, who: 9 }
+    // Host 9 sends host 4's box as its own, hoping the operator publishes the secret it shares with it.
+    const res = openOffer(victim, thief, operator, signature)
     if (!('evidence' in res)) throw new Error('opened')
     expect(res.evidence.shared.every((b) => b === 0)).toBe(true)
-    expect(checkEvidence(victim, thief, relay.publicKey, signature, res.evidence)).toBe(true)
+    expect(checkEvidence(victim, thief, operator.publicKey, signature, res.evidence)).toBe(true)
   })
 })

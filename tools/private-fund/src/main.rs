@@ -1,32 +1,30 @@
-//! Funds a session account from Nethermind's Stellar private payments pool.
+//! Moves money from one account to another through Nethermind's Stellar private payments pool.
 //!
-//! The renter's public account never pays the relay or the host. Instead:
+//! 1. The sender deposits XLM into the shielded pool (public: "sender put X into the pool"),
+//! 2. passes that note on privately to the receiver's privacy keys
+//!    (public: "someone made a private transfer"; receiver and amount are hidden),
+//! 3. and the receiver withdraws to itself (public: "receiver got Y from the pool").
 //!
-//! 1. the renter deposits XLM into the shielded pool (public: "renter put X into the pool"),
-//! 2. the renter privately transfers that note to the session account's privacy keys
-//!    (public: "someone made a private transfer"; recipient and amount are hidden),
-//! 3. the session account withdraws to itself (public: "session got Y from the pool").
-//!
-//! The session account then opens the payment channel (scripts/private-fund.ts).
-//! On chain nothing links the renter to the session account except timing and amount,
+//! The receiver can then put out jobs in the market (scripts/lib/fund.ts).
+//! On chain nothing links the two accounts except timing and amount,
 //! which is why real use should wait between steps (MARKET_STEP_DELAY_SECONDS) and use
 //! amounts that many others use too.
 //!
-//! Only what this run deposits is moved. Anything the renter already had in the pool, for
-//! example from a run that stopped halfway, stays the renter's.
+//! Only what this run deposits is moved. Anything the sender already had in the pool, for
+//! example from a run that stopped halfway, stays the sender's.
 //!
 //! TESTNET ONLY. The pool is Nethermind's unaudited reference implementation.
 //!
 //! Environment:
-//!   MARKET_RENTER_SECRET   renter's Stellar secret key (S...)
-//!   MARKET_SESSION_SECRET  session account's Stellar secret key (S...); the account must exist
-//!   MARKET_DEPOSIT_STROOPS amount the renter deposits (default 100000000 = 10 XLM)
+//!   MARKET_FROM_SECRET     the sender's Stellar secret key (S...)
+//!   MARKET_TO_SECRET       the receiver's Stellar secret key (S...); the account must exist
+//!   MARKET_DEPOSIT_STROOPS amount to deposit (default 100000000 = 10 XLM)
 //!   MARKET_STEP_DELAY_SECONDS  wait a random time of up to this long before step 2 and before
-//!                         step 3 (default 0, which is fine for a test but easy to link)
+//!                          step 3 (default 0, which is fine for a test but easy to link)
 //!   MARKET_WALLET_DIR      where the two encrypted wallet databases live (default .market/wallets)
-//!   SPP_RPC_URL           default https://soroban-testnet.stellar.org
-//!   SPP_BOOTNODE_URL      default https://bootnode.dev-nethermind.xyz ("" disables it)
-//!   SPP_POOL_CONTRACT_ID  default: first enabled pool in deployment/deployments.json
+//!   SPP_RPC_URL            default https://soroban-testnet.stellar.org
+//!   SPP_BOOTNODE_URL       default https://bootnode.dev-nethermind.xyz ("" disables it)
+//!   SPP_POOL_CONTRACT_ID   default: first enabled pool in deployment/deployments.json
 //!
 //! Prints one JSON object per step on stdout. Progress goes to stderr.
 
@@ -119,7 +117,7 @@ struct Wallet {
     address: String,
 }
 
-fn open_session(
+fn open_wallet(
     label: &str,
     secret: &str,
     dir: &Path,
@@ -174,8 +172,8 @@ fn delay(max: u64) {
 }
 
 fn main() -> Res<()> {
-    let renter_secret = std::env::var("MARKET_RENTER_SECRET").map_err(|_| "MARKET_RENTER_SECRET is required")?;
-    let session_secret = std::env::var("MARKET_SESSION_SECRET").map_err(|_| "MARKET_SESSION_SECRET is required")?;
+    let from_secret = std::env::var("MARKET_FROM_SECRET").map_err(|_| "MARKET_FROM_SECRET is required")?;
+    let to_secret = std::env::var("MARKET_TO_SECRET").map_err(|_| "MARKET_TO_SECRET is required")?;
     let deposit: u128 = env_or("MARKET_DEPOSIT_STROOPS", "100000000").parse()?;
     let max_delay: u64 = env_or("MARKET_STEP_DELAY_SECONDS", "0").parse()?;
     let dir = PathBuf::from(env_or("MARKET_WALLET_DIR", ".market/wallets"));
@@ -192,37 +190,37 @@ fn main() -> Res<()> {
     let artifacts = store.artifacts(&stem.to_string())?;
     let prover = ProverHandle::from(LocalProver::from_artifacts(&[(stem, artifacts)])?);
 
-    // 1. Renter deposits into the shielded pool. The note is worth `deposit`; the fee comes on top.
-    let renter = open_session("renter", &renter_secret, &dir, &config, &pool_cfg, prover.clone())?;
-    let fee = u128::from(renter.pool.fee()?);
+    // 1. Sender deposits into the shielded pool. The note is worth `deposit`; the fee comes on top.
+    let sender = open_wallet("sender", &from_secret, &dir, &config, &pool_cfg, prover.clone())?;
+    let fee = u128::from(sender.pool.fee()?);
     // Steps 2 and 3 each pay the fee out of what they move.
     let sent = deposit.checked_sub(fee).filter(|v| *v > fee).ok_or("the deposit does not cover the pool fees")?;
     let out = sent - fee;
-    let had = balance(&renter)?;
+    let had = balance(&sender)?;
     if had > 0 {
-        log(format!("The renter already has {had} stroops in the pool. They stay there."));
+        log(format!("The sender already has {had} stroops in the pool. They stay there."));
     }
-    log(format!("Renter {} deposits {deposit} stroops (pool fee {fee})", renter.address));
-    let dep = renter.pool.deposit(NoteAmount::from(deposit))?;
-    step("deposit", json!({ "from": renter.address, "amount": deposit.to_string(), "fee": fee.to_string(), "tx": dep.tx_hash }));
+    log(format!("Sender {} deposits {deposit} stroops (pool fee {fee})", sender.address));
+    let dep = sender.pool.deposit(NoteAmount::from(deposit))?;
+    step("deposit", json!({ "from": sender.address, "amount": deposit.to_string(), "fee": fee.to_string(), "tx": dep.tx_hash }));
 
-    // 2. Renter privately transfers the note to the session account's privacy keys.
-    let session = open_session("session", &session_secret, &dir, &config, &pool_cfg, prover)?;
-    let (note_key, enc_key) = session.account.privacy_keys()?;
-    let session_had = balance(&session)?;
-    wait_arrival(&renter, had, deposit, "renter")?;
+    // 2. Sender privately transfers the note to the receiver's privacy keys.
+    let receiver = open_wallet("receiver", &to_secret, &dir, &config, &pool_cfg, prover)?;
+    let (note_key, enc_key) = receiver.account.privacy_keys()?;
+    let receiver_had = balance(&receiver)?;
+    wait_arrival(&sender, had, deposit, "sender")?;
     delay(max_delay);
-    log(format!("Renter transfers {sent} stroops privately to the session account"));
-    let txs = renter.pool.transfer(TransferRecipient::keys(note_key, enc_key), NoteAmount::from(sent))?;
+    log(format!("Sender transfers {sent} stroops privately to the receiver"));
+    let txs = sender.pool.transfer(TransferRecipient::keys(note_key, enc_key), NoteAmount::from(sent))?;
     step("transfer", json!({ "amount": sent.to_string(), "txs": txs.iter().map(|t| t.tx_hash.clone()).collect::<Vec<_>>() }));
 
-    // 3. Session account withdraws to itself.
-    wait_arrival(&session, session_had, sent, "session")?;
+    // 3. Receiver account withdraws to itself.
+    wait_arrival(&receiver, receiver_had, sent, "receiver")?;
     delay(max_delay);
-    log(format!("Session {} withdraws {out} stroops", session.address));
-    let txs = session.pool.withdraw(NoteAmount::from(out), session.address.clone())?;
-    step("withdraw", json!({ "to": session.address, "amount": out.to_string(), "txs": txs.iter().map(|t| t.tx_hash.clone()).collect::<Vec<_>>() }));
+    log(format!("Receiver {} withdraws {out} stroops", receiver.address));
+    let txs = receiver.pool.withdraw(NoteAmount::from(out), receiver.address.clone())?;
+    step("withdraw", json!({ "to": receiver.address, "amount": out.to_string(), "txs": txs.iter().map(|t| t.tx_hash.clone()).collect::<Vec<_>>() }));
 
-    step("done", json!({ "pool": pool_cfg.pool_contract_id, "session": session.address, "withdrawn": out.to_string() }));
+    step("done", json!({ "pool": pool_cfg.pool_contract_id, "receiver": receiver.address, "withdrawn": out.to_string() }));
     Ok(())
 }

@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from 'react'
 import type { Keypair } from '@stellar/stellar-sdk'
 import { Keypair as Keys } from '@stellar/stellar-sdk'
-import { CHANNEL_WASM, friendbot, openChannel, xlmToStroops, type JobSpec, type JobStatus, type MarketConfig } from '../../../packages/core/src/index.ts'
+import { CHANNEL_WASM, friendbot, openChannel, xlmToStroops, type JobSpec, type JobStatus, type MarketConfig } from '@market/core'
 import { MarketClient, type ChannelAudit, type ClosedChannel, type RentResult } from '../../../packages/sdk/src/index.ts'
 import { market, server } from './chain.ts'
 import { MARKET, RELAY_URL } from './config.ts'

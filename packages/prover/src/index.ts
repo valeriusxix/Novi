@@ -1,29 +1,29 @@
 import { Worker } from 'node:worker_threads'
-import type { OpenedBid } from '../../core/src/index.ts'
+import type { Limits, OpenedOffer } from '@market/core'
 
-/** Bids one auction takes. The circuit is made for this many. */
-export const SLOTS = 8
+/** Bids one job takes. The circuit is made for this many. */
+export const SLOTS = 16
 
-/** One place in an auction, in the order the bids came. */
-export type Slot = { hostId: number; opened: OpenedBid } | { hostId: number; unreadable: Uint8Array /* its commitment */ }
+/** One of the job's places, in the order the bids came. `out` is the commitment of a bid that takes no part. */
+export type Slot = { hostId: number; rating: number } & ({ opened: OpenedOffer } | { out: Uint8Array })
 
-export interface Cleared {
-  /** The winner's place, or undefined if every bid was above the maximum. */
+export interface Proven {
+  /** The winner's place, or undefined if no offer was within the limits. */
   winner?: number
-  /** What the winner is paid per second (0 without a winner). */
+  /** The winner's offer (zeros without a winner). */
   price: bigint
+  time: number
   /** 256 bytes, as the market contract takes it. */
   proof: Uint8Array
 }
 
-const HEAD = 72
-const PER_SLOT = 77
-const OUTPUT = 1 + 8 + 256
+const HEAD = 111
+const PER_SLOT = 83
+const OUTPUT = 1 + 8 + 4 + 256
 
 /**
- * Clears auctions by the rules and proves it: the lowest price wins, and is
- * paid what the runner-up asked. The rules are in zk/circuit, so what is
- * claimed and what is proved cannot differ.
+ * Picks the winner by the market's rules and proves it. The rules are in
+ * zk/circuit, so what is claimed and what is proved cannot differ.
  */
 export class Prover {
   private worker?: Worker
@@ -50,30 +50,40 @@ export class Prover {
     return worker
   }
 
-  async prove(auction: { tag: Uint8Array; maxPrice: bigint; slots: Slot[] }): Promise<Cleared> {
-    if (auction.slots.length > SLOTS) throw new Error(`an auction has at most ${SLOTS} bids`)
+  async prove(job: { tag: Uint8Array; limits: Limits; budgetSalt: Uint8Array; slots: Slot[] }): Promise<Proven> {
+    if (job.slots.length > SLOTS) throw new Error(`a job has at most ${SLOTS} bids`)
+    const { budget, maxTime, weights } = job.limits
     const input = new Uint8Array(HEAD + SLOTS * PER_SLOT)
     const view = new DataView(input.buffer)
+    /** A number of up to 32 bytes, so that it ends at `end`. */
+    const put = (bytes: Uint8Array, end: number) => input.set(bytes, end - bytes.length)
     globalThis.crypto.getRandomValues(input.subarray(0, 32))
-    input.set(auction.tag, 32)
-    view.setBigUint64(64, auction.maxPrice)
-    auction.slots.forEach((slot, i) => {
+    put(job.tag, 64)
+    view.setBigUint64(64, budget)
+    put(job.budgetSalt, 104)
+    view.setUint32(104, maxTime)
+    input.set([weights.price, weights.rating, weights.time], 108)
+    job.slots.forEach((slot, i) => {
       const at = HEAD + i * PER_SLOT
       view.setUint32(at + 1, slot.hostId)
+      view.setUint16(at + 5, slot.rating)
       if ('opened' in slot) {
         input[at] = 1
-        view.setBigUint64(at + 5, slot.opened.price)
-        input.set(slot.opened.salt, at + 45 - slot.opened.salt.length)
+        view.setBigUint64(at + 7, slot.opened.price)
+        view.setUint32(at + 15, slot.opened.time)
+        put(slot.opened.salt, at + 51)
       } else {
         input[at] = 2
-        input.set(slot.unreadable, at + 45)
+        put(slot.out, at + 83)
       }
     })
     const out = await this.run(input)
+    const answer = new DataView(out.buffer)
     return {
       winner: out[0] < SLOTS ? out[0] : undefined,
-      price: new DataView(out.buffer).getBigUint64(1),
-      proof: out.slice(9),
+      price: answer.getBigUint64(1),
+      time: answer.getUint32(9),
+      proof: out.slice(13),
     }
   }
 

@@ -1,4 +1,4 @@
-import type { Auction, MarketHost } from '../../../packages/core/src/index.ts'
+import type { Auction, MarketHost } from '@market/core'
 import { useNow } from './now.ts'
 import { MARKET } from './config.ts'
 import { isLive, useAuctions, useHosts, type Live } from './chain.ts'

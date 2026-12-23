@@ -27,7 +27,8 @@
 //!
 //! The market also takes money that was simply sent to it, which is how x402
 //! payments arrive. The operator then says what it was for (`post_paid`,
-//! `top_up_paid`), and can never claim more than came in.
+//! `top_up_paid`) or sends it back (`refund_paid`), and can never claim more
+//! than came in.
 #![no_std]
 
 use soroban_sdk::{
@@ -60,8 +61,8 @@ pub const MAX_SUMMARY: u32 = 500;
 pub const MAX_PAPER: u32 = 8_192;
 pub const MAX_LABEL: u32 = 64;
 
-/// Seconds bidding may stay open: up to a day, and short enough at the other end for agents in a hurry.
-pub const WINDOW: core::ops::RangeInclusive<u32> = 10..=86_400;
+/// Seconds bidding may stay open: up to a day (and a little, for clocks that differ), and short enough at the other end for agents in a hurry.
+pub const WINDOW: core::ops::RangeInclusive<u64> = 10..=DAY + 60;
 /// Seconds a host may be given for the work, and a client to look at it: up to a week.
 pub const WORK: core::ops::RangeInclusive<u32> = 10..=604_800;
 /// Seconds between the end of bidding and the moment the seals can be opened,
@@ -231,10 +232,18 @@ impl Market {
         Self::open(env, client, terms, sealed_budget, sealed_job)
     }
 
+    /// Send money back that was sent here for something that could not be done. Auth: operator.
+    pub fn refund_paid(env: &Env, to: Address, amount: i128) {
+        Self::config(env).operator.require_auth();
+        claim_paid_in(env, amount);
+        pay_out(env, &to, amount);
+    }
+
     fn open(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes, sealed_job: Bytes) -> u32 {
         let w = &terms.weights;
         let weights_add_up = w.price <= 100 && w.rating <= 100 && w.time <= 100 && w.price + w.rating + w.time == 100;
-        let times_fit = WINDOW.contains(&terms.window) && WORK.contains(&terms.max_time) && WORK.contains(&terms.review_time);
+        let now = env.ledger().timestamp();
+        let times_fit = WINDOW.contains(&terms.closes_at.saturating_sub(now)) && WORK.contains(&terms.max_time) && WORK.contains(&terms.review_time);
         assert_with_error!(env, weights_add_up && times_fit && terms.summary.len() <= MAX_SUMMARY, Error::InvalidTerms);
         assert_with_error!(env, terms.lock >= DEPOSIT_PART && terms.lock <= u64::MAX as i128, Error::InvalidAmount);
         assert_with_error!(env, sealed_budget.len() == BOX_BYTES && fits_proof(&terms.budget), Error::InvalidTerms);
@@ -242,8 +251,6 @@ impl Market {
         let id = Self::job_count(env);
         env.storage().instance().set(&DataKey::JobCount, &(id + 1));
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
-        let now = env.ledger().timestamp();
-        let closes_at = now + terms.window as u64;
         let mut hosts = Vec::new(env);
         let mut ratings = Vec::new(env);
         let mut commitments = Vec::new(env);
@@ -252,14 +259,13 @@ impl Market {
             ratings.push_back(0);
             commitments.push_back(BytesN::from_array(env, &[0; 32]));
         }
-        JobPosted { job: id, kind: terms.kind.clone(), lock: terms.lock, closes_at }.publish(env);
+        JobPosted { job: id, kind: terms.kind.clone(), lock: terms.lock, closes_at: terms.closes_at }.publish(env);
         let job = Job {
             id,
             state: State::Open,
             client,
             opened_at: now,
-            closes_at,
-            round: round_at(&Self::config(env), closes_at + OPENING_DELAY),
+            round: round_at(&Self::config(env), terms.closes_at + OPENING_DELAY),
             deposit: terms.lock / DEPOSIT_PART,
             escrow: terms.lock,
             terms,
@@ -294,7 +300,7 @@ impl Market {
         let mut host = Self::host(env, host_id);
         host.account.require_auth();
         let now = env.ledger().timestamp();
-        assert_with_error!(env, j.state == State::Open && now < j.closes_at, Error::BiddingClosed);
+        assert_with_error!(env, j.state == State::Open && now < j.terms.closes_at, Error::BiddingClosed);
         assert_with_error!(env, now >= host.suspended_until, Error::Suspended);
         assert_with_error!(env, host.account != j.client, Error::OwnJob);
         assert_with_error!(env, j.bids < SLOTS, Error::JobFull);
@@ -338,7 +344,7 @@ impl Market {
         let mut j = Self::job(env, job);
         let now = env.ledger().timestamp();
         assert_with_error!(env, j.state == State::Open || j.state == State::Rematch, Error::WrongState);
-        assert_with_error!(env, now >= j.closes_at, Error::BiddingOpen);
+        assert_with_error!(env, now >= j.terms.closes_at, Error::BiddingOpen);
         assert_with_error!(env, budget as i128 <= j.terms.lock, Error::OverTheLock);
         for u in unreadable.iter() {
             let bit = 1u32.checked_shl(u.slot).unwrap_or(0);
@@ -388,7 +394,7 @@ impl Market {
         let mut j = Self::job(env, job);
         let now = env.ledger().timestamp();
         let (over, too_late) = match j.state {
-            State::Open => (now >= j.closes_at, now >= j.closes_at + AWARD_WITHIN),
+            State::Open => (now >= j.terms.closes_at, now >= j.terms.closes_at + AWARD_WITHIN),
             State::Rematch => (true, now >= j.due_at),
             _ => panic_with_error!(env, Error::WrongState),
         };
@@ -765,7 +771,7 @@ fn save_job(env: &Env, job: &Job) {
 /// Keep something for as long as its job can need it: until the judge would have decided, and a day longer.
 fn keep(env: &Env, job: &Job, key: &DataKey, bytes: &Bytes) {
     let t = &job.terms;
-    let seconds = t.window as u64 + t.max_time as u64 + t.review_time as u64 + JUDGE_WITHIN + DAY;
+    let seconds = (t.closes_at - job.opened_at) + t.max_time as u64 + t.review_time as u64 + JUDGE_WITHIN + DAY;
     let ledgers = ((seconds / 5) as u32).min(env.storage().max_ttl());
     env.storage().temporary().set(key, bytes);
     env.storage().temporary().extend_ttl(key, ledgers, ledgers);

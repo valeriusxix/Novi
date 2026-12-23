@@ -9,7 +9,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { envOr, TESTNET } from '../packages/core/src/index.ts'
+import { envOr, TESTNET } from '@market/core'
 import { ROOT, sleep, start, startScript, stopAll, until } from './lib/processes.ts'
 import { load, serverSettings } from './lib/state.ts'
 

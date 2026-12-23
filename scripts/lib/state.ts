@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Keypair } from '@stellar/stellar-sdk'
-import { envOr, txLink } from '../../packages/core/src/index.ts'
+import { envOr, txLink } from '@market/core'
 
 /**
  * What the scripts remember: generated keys, deployed contracts and tx hashes.
@@ -12,14 +12,15 @@ const DIR = new URL('../../.market/', import.meta.url)
 const NAME = envOr('MARKET_STATE', 'testnet')
 const FILE = new URL(`${NAME}.json`, DIR)
 
-export type Role = 'admin' | 'relay' | 'renter' | 'session'
+export type Role = 'admin' | 'operator' | 'judge' | 'client' | 'fresh'
 
 export interface DemoHost {
+  name: string
   hardware: string
-  /** XLM a second, for each kind of work (apps/host/src/prices.ts). */
+  /** XLM for a core-second of each kind of work, and the seconds it promises for one (apps/host). */
   price: string
+  pace: number
   key: string
-  owner: string
   id?: number
 }
 
@@ -64,8 +65,13 @@ export function logTx(s: State, label: string, hash: string): void {
   console.log(`  ✓ ${label}\n    ${txLink(hash)}`)
 }
 
-/** The settings of apps/relay/src/serve.ts for the market that is set up: its relay, and all demo hosts. */
-export function serverSettings({ market, keys, hosts }: State): Record<'MARKET_RELAY_SECRET' | 'MARKET_CONTRACT' | 'MARKET_HOSTS', string> {
-  if (!keys.relay || !market || !hosts.length || hosts.some((h) => h.id === undefined)) throw new Error('No market is set up. Run `npm run testnet:setup` first.')
-  return { MARKET_RELAY_SECRET: keys.relay, MARKET_CONTRACT: market.id, MARKET_HOSTS: JSON.stringify(hosts.map((h) => ({ secret: h.key, price: h.price }))) }
+/** The settings of apps/operator/src/serve.ts for the market that is set up: its operator, its judge and the demo hosts. */
+export function serverSettings({ market, keys, hosts }: State): Record<'MARKET_OPERATOR_SECRET' | 'MARKET_JUDGE_SECRET' | 'MARKET_CONTRACT' | 'MARKET_HOSTS', string> {
+  if (!keys.operator || !keys.judge || !market || hosts.some((h) => h.id === undefined)) throw new Error('No market is set up. Run `npm run testnet:setup` first.')
+  return {
+    MARKET_OPERATOR_SECRET: keys.operator,
+    MARKET_JUDGE_SECRET: keys.judge,
+    MARKET_CONTRACT: market.id,
+    MARKET_HOSTS: JSON.stringify(hosts.map((h) => ({ secret: h.key, price: h.price, pace: h.pace }))),
+  }
 }

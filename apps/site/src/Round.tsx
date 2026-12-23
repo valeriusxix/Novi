@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Auction } from '../../../packages/core/src/index.ts'
+import type { Auction } from '@market/core'
 import { MoonPainter, type Body } from './moon.ts'
 import { count, xlm } from './words.ts'
 

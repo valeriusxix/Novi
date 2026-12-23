@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process'
 import { Keypair, Operation, rpc } from '@stellar/stellar-sdk'
-import { sendClassicOp, stroopsToXlm } from '../../packages/core/src/index.ts'
+import { sendClassicOp, stroopsToXlm } from '@market/core'
 import { logTx, save, type State } from './state.ts'
 
 const BIN = new URL('../../tools/private-fund/target/release/market-private-fund', import.meta.url).pathname
-const SESSION_FEE_FLOAT = '3'
+/** What the new account starts with: the least an account must hold, and the fee for taking its money out of the pool. */
+const START = '3'
 
 interface Step {
   step: string
@@ -29,42 +30,30 @@ function runFundTool(env: Record<string, string>): Promise<Step[]> {
 }
 
 /**
- * Make a fresh session account and fund it through Nethermind's private pool:
- * the relay creates the account with a little XLM for fees, then the renter
- * deposits into the pool, transfers the note privately to the session's keys,
- * and the session withdraws to itself. Returns the session key and the amount
- * it withdrew (stroops).
+ * Make a new account and move money to it through Nethermind's private pool,
+ * so that nothing on chain links it to `from`: `from` deposits, passes the note
+ * on privately, and the new account takes it out. `starter`, which many
+ * accounts have in common, gives it what an account must have to exist.
  */
-export async function fundSessionPrivately(opts: {
-  server: rpc.Server
-  state: State
-  renter: Keypair
-  relay: Keypair
-  deposit: bigint
-}): Promise<{ session: Keypair; withdrawn: bigint }> {
-  const { server, state: s, renter, relay, deposit } = opts
-  const session = Keypair.random()
-  s.keys.session = session.secret()
+export async function fundPrivately(opts: { server: rpc.Server; state: State; from: Keypair; starter: Keypair; amount: bigint }): Promise<{ account: Keypair; received: bigint }> {
+  const { server, state: s, from, starter, amount } = opts
+  const account = Keypair.random()
+  s.keys.fresh = account.secret()
   save(s)
 
-  const created = await sendClassicOp(server, relay, Operation.createAccount({ destination: session.publicKey(), startingBalance: SESSION_FEE_FLOAT }))
-  console.log(`  session ${session.publicKey()}`)
-  logTx(s, `create session account with ${SESSION_FEE_FLOAT} XLM for fees`, created.hash)
+  const created = await sendClassicOp(server, starter, Operation.createAccount({ destination: account.publicKey(), startingBalance: START }))
+  logTx(s, `create a fresh account with ${START} XLM`, created.hash)
 
-  const steps = await runFundTool({
-    MARKET_RENTER_SECRET: renter.secret(),
-    MARKET_SESSION_SECRET: session.secret(),
-    MARKET_DEPOSIT_STROOPS: deposit.toString(),
-  })
-  let withdrawn = 0n
+  const steps = await runFundTool({ MARKET_FROM_SECRET: from.secret(), MARKET_TO_SECRET: account.secret(), MARKET_DEPOSIT_STROOPS: amount.toString() })
+  let received = 0n
   for (const { step, data } of steps) {
-    if (step === 'deposit') logTx(s, `renter deposits ${stroopsToXlm(BigInt(String(data.amount)))} XLM into the pool`, String(data.tx))
-    if (step === 'transfer') (data.txs as string[]).forEach((h) => logTx(s, 'renter transfers the note privately (amount and recipient hidden)', h))
+    if (step === 'deposit') logTx(s, `the client deposits ${stroopsToXlm(BigInt(String(data.amount)))} XLM into the private pool`, String(data.tx))
+    if (step === 'transfer') (data.txs as string[]).forEach((h) => logTx(s, 'it passes the note on privately (amount and receiver hidden)', h))
     if (step === 'withdraw') {
-      withdrawn = BigInt(String(data.amount))
-      ;(data.txs as string[]).forEach((h) => logTx(s, `session withdraws ${stroopsToXlm(withdrawn)} XLM from the pool`, h))
+      received = BigInt(String(data.amount))
+      ;(data.txs as string[]).forEach((h) => logTx(s, `the fresh account takes ${stroopsToXlm(received)} XLM out of the pool`, h))
     }
   }
-  if (withdrawn === 0n) throw new Error('The session account received nothing from the pool')
-  return { session, withdrawn }
+  if (received === 0n) throw new Error('the fresh account received nothing from the pool')
+  return { account, received }
 }

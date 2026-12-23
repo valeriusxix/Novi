@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { chargedReceipts } from '../../../packages/core/src/index.ts'
+import { chargedReceipts } from '@market/core'
 import { auditChannel, type ChannelAudit } from '../../../packages/sdk/src/index.ts'
 import { market } from './chain.ts'
 import { fromText, takeReceipts, toText, type ReceiptFile } from './receipts.ts'

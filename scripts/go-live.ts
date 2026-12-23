@@ -8,7 +8,7 @@
  * Testnet keys only. They go to Railway's variables and nowhere else, and none is printed.
  */
 import railway from '../railway.json' with { type: 'json' }
-import { CHANNEL_WASM, requireEnv } from '../packages/core/src/index.ts'
+import { CHANNEL_WASM, requireEnv } from '@market/core'
 import { until } from './lib/processes.ts'
 import { load, serverSettings } from './lib/state.ts'
 

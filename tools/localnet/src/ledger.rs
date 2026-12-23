@@ -5,6 +5,7 @@
 //! network. What is left out: consensus, any classic operation besides payments
 //! and new accounts, fees by resource (every transaction costs the base fee) and
 //! multisig.
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::BTreeMap, rc::Rc};
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -71,6 +72,7 @@ pub struct Simulated {
     pub result: ScVal,
     pub auth: Vec<SorobanAuthorizationEntry>,
     pub data: SorobanTransactionData,
+    pub events: Vec<ContractEvent>,
 }
 
 impl Ledger {
@@ -146,13 +148,16 @@ impl Ledger {
         let mut diagnostics = vec![];
         // The call will run in the next ledger at the earliest.
         let info = LedgerInfo { sequence_number: self.sequence + 1, ..self.info() };
-        let run = invoke_host_function_in_recording_mode(&budget, true, f, source, mode, info, Rc::new(Snapshot(self.entries.clone())), [0; 32], &mut diagnostics)
+        // The nonces of what is to be signed come from this, so no two calls may have the same.
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let seed = sha256(&nanos.to_be_bytes());
+        let run = invoke_host_function_in_recording_mode(&budget, true, f, source, mode, info, Rc::new(Snapshot(self.entries.clone())), seed, &mut diagnostics)
             .map_err(|e| format!("{e:?}"))?;
         let result = run.invoke_result.map_err(|e| format!("{e:?}"))?;
         let mut resources = run.resources;
         // Some margin, as the public RPC servers add.
         resources.instructions = (resources.instructions as f64 * 1.05) as u32 + 100_000;
-        Ok(Simulated { result, auth: run.auth, data: SorobanTransactionData { ext: SorobanTransactionDataExt::V0, resources, resource_fee: 10_000 } })
+        Ok(Simulated { result, auth: run.auth, events: run.contract_events, data: SorobanTransactionData { ext: SorobanTransactionDataExt::V0, resources, resource_fee: 10_000 } })
     }
 
     /// Run a contract call as it will count, held to the resources it declares.

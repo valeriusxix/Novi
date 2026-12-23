@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "MCP server exposing the rent_compute tool to agents",
+  "description": "MCP server: lets an agent put out jobs in the market, and take them on",
   "bin": {
     "market-mcp": "./bin/market-mcp.mjs"
   },

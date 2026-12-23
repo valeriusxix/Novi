@@ -2,7 +2,7 @@
   "name": "cella-market",
   "private": true,
   "version": "0.1.0",
-  "description": "A private market for compute on Stellar: hosts send sealed bids, agents pay by the second",
+  "description": "A private market for compute on Stellar: sealed budgets and bids, escrow, ratings and slashing",
   "license": "MIT",
   "type": "module",
   "workspaces": [
@@ -13,7 +13,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "exec node --import tsx apps/relay/src/serve.ts",
+    "start": "exec node --import tsx apps/operator/src/serve.ts",
     "local": "tsx scripts/local.ts",
     "build:contracts": "tsx scripts/build-contracts.ts",
     "build:prover": "tsx scripts/build-prover.ts",
@@ -24,9 +24,9 @@
     "typecheck": "tsc -p tsconfig.json",
     "testnet:setup": "tsx scripts/setup.ts",
     "testnet:e2e": "tsx scripts/e2e.ts",
-    "relay": "node --import tsx apps/relay/src/main.ts",
     "host": "node --import tsx apps/host/src/main.ts",
-    "mcp": "node packages/mcp/bin/market-mcp.mjs"
+    "mcp": "node packages/mcp/bin/market-mcp.mjs",
+    "operator": "node --import tsx apps/operator/src/main.ts"
   },
   "dependencies": {
     "tsx": "^4.19.0"

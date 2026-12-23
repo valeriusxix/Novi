@@ -122,7 +122,7 @@ impl Setup<'_> {
             lock: LOCK,
             budget: self.hash(0),
             weights: Weights { price: 50, rating: 30, time: 20 },
-            window: 60,
+            closes_at: self.env.ledger().timestamp() + 60,
             max_time: 1_000,
             review_time: 600,
             fallback: true,
@@ -243,7 +243,7 @@ fn from_a_post_to_a_paid_host() {
     let job = s.post();
     assert_eq!(s.gained(&s.client), -LOCK);
     let j = s.market.job(&job);
-    assert_eq!((j.state, j.deposit, j.escrow, j.budget, j.closes_at), (State::Open, DEPOSIT, LOCK, 0, START + 60));
+    assert_eq!((j.state, j.deposit, j.escrow, j.budget, j.terms.closes_at), (State::Open, DEPOSIT, LOCK, 0, START + 60));
 
     // Host 1 is a little dearer than host 0 but much faster. Host 2 is over the budget.
     let offers = [(4_000, 900), (4_500, 100), (8_001, 10)];
@@ -574,6 +574,9 @@ fn money_that_was_sent_in_is_claimed_once() {
     refused!(s.market.try_post_paid(&s.client, &t, &s.a_box(), &s.note(1)), NotPaidIn);
     refused!(s.market.try_top_up_paid(&0, &(DEPOSIT + 1)), NotPaidIn);
     s.market.top_up_paid(&0, &DEPOSIT);
+    refused!(s.market.try_refund_paid(&s.operator, &1), NotPaidIn);
+    s.token.transfer(&s.client, &s.market.address, &77);
+    s.market.refund_paid(&s.client, &77);
     s.books_balance();
     s.bid(job, 0, 5_000, 100, true);
     assert_eq!(s.gained(&s.accounts[0]), 0);
@@ -598,8 +601,9 @@ fn terms_have_limits() {
     let invalid = soroban_sdk::Error::from_contract_error(Error::InvalidTerms as u32);
     let amount = soroban_sdk::Error::from_contract_error(Error::InvalidAmount as u32);
     let long = String::from_str(&s.env, &"x".repeat(501).to_string());
-    assert_eq!(refused_with(&|t| t.window = 9), invalid);
-    assert_eq!(refused_with(&|t| t.window = 86_401), invalid);
+    assert_eq!(refused_with(&|t| t.closes_at = START + 9), invalid);
+    assert_eq!(refused_with(&|t| t.closes_at = START + DAY + 61), invalid);
+    assert_eq!(refused_with(&|t| t.closes_at = 5), invalid);
     assert_eq!(refused_with(&|t| t.max_time = 0), invalid);
     assert_eq!(refused_with(&|t| t.review_time = 604_801), invalid);
     assert_eq!(refused_with(&|t| t.weights.price = 51), invalid);
@@ -610,7 +614,7 @@ fn terms_have_limits() {
     assert_eq!(refused_with(&|t| t.lock = -10), amount);
     refused!(s.market.try_post(&s.client, &s.terms(), &Bytes::from_array(&s.env, &[0; 3]), &s.note(1)), InvalidTerms);
     let mut day = s.terms();
-    day.window = 86_400;
+    day.closes_at = START + DAY;
     s.post_as(&day);
     s.books_balance();
 }
@@ -715,6 +719,7 @@ fn calls_need_their_partys_authorization() {
     assert!(m.try_bid(&open, &0, &s.hash(1), &s.a_box(), &true).is_err());
     assert!(m.try_top_up(&s.client, &0, &1).is_err());
     assert!(m.try_top_up_paid(&0, &1).is_err());
+    assert!(m.try_refund_paid(&s.client, &1).is_err());
     assert!(m.try_withdraw(&0, &1).is_err());
     assert!(m.try_deliver(&working, &s.note(3)).is_err());
     assert!(m.try_hand_back(&working).is_err());

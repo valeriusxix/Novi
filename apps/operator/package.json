@@ -1,0 +1,20 @@
+{
+  "name": "@market/operator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Operator: opens the sealed bids, awards each job with a proof, and takes x402 payments into escrow",
+  "scripts": {
+    "start": "node --import tsx src/main.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@market/core": "0.1.0",
+    "@market/host": "0.1.0",
+    "@market/judge": "0.1.0",
+    "@market/prover": "0.1.0",
+    "@stellar/stellar-sdk": "^17.5.0",
+    "@x402/core": "^2.35.0",
+    "@x402/stellar": "^2.35.0"
+  }
+}

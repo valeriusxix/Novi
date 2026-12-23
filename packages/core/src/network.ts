@@ -1,4 +1,4 @@
-import { Asset, Networks } from '@stellar/stellar-sdk'
+import { Asset, Config, Networks } from '@stellar/stellar-sdk'
 
 // The site runs this code in the browser, where apps/site/src/env.ts puts its settings in the same place.
 // Written like this because its build replaces the words "process.env" with an empty object.
@@ -49,17 +49,13 @@ export const TESTNET = {
   passphrase: Networks.TESTNET,
   rpcUrl: envOr('MARKET_RPC_URL', 'https://soroban-testnet.stellar.org'),
   friendbotUrl: envOr('MARKET_FRIENDBOT_URL', 'https://friendbot.stellar.org'),
+  /** Only asked how long ledgers take, by the x402 library. */
+  horizonUrl: envOr('MARKET_HORIZON_URL', 'https://horizon-testnet.stellar.org'),
   explorer: 'https://stellar.expert/explorer/testnet',
 }
 
 /** Stellar Asset Contract address for native XLM on testnet. */
 export const XLM_SAC_TESTNET = Asset.native().contractId(Networks.TESTNET)
-
-/**
- * Hex hash of the one-way channel wasm (contracts/channel). The relay takes no
- * channel that runs other code. `npm run build:contracts` checks it.
- */
-export const CHANNEL_WASM = '2a845ef60b5b7575797a631518f4b4ec1bc840253302a9fb0bfcea95caf7bce7'
 
 /** 1 XLM = 10,000,000 stroops. */
 export const STROOPS_PER_XLM = 10_000_000n
@@ -85,6 +81,8 @@ export function stroopsToXlm(stroops: bigint): string {
 
 /** Explorers know nothing of a network on this machine. */
 const isLocal = /^http:\/\/(127\.0\.0\.1|localhost)\b/.test(TESTNET.rpcUrl)
+// Libraries that make their own connections go by this. It stays off for every other address.
+if (isLocal) Config.setAllowHttp(true)
 
 export function txLink(hash: string): string {
   return isLocal ? `local transaction ${hash}` : `${TESTNET.explorer}/tx/${hash}`

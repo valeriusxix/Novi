@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { TESTNET } from '../../../packages/core/src/index.ts'
+import { TESTNET } from '@market/core'
 import { IS_LOCAL } from './config.ts'
 import { short } from './words.ts'
 

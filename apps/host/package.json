@@ -3,13 +3,18 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Demo compute host: runs jobs only while the relay keeps paying",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "description": "A host that bids for jobs and does them by itself",
   "scripts": {
     "start": "node --import tsx src/main.ts",
     "test": "vitest run"
   },
   "dependencies": {
     "@market/core": "0.1.0",
+    "@market/runner": "0.1.0",
+    "@market/sdk": "0.1.0",
     "@stellar/stellar-sdk": "^17.5.0"
   }
 }

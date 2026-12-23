@@ -1,0 +1,12 @@
+{
+  "name": "@market/runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Does the kinds of work the market knows, each in a process of its own",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "test": "vitest run" },
+  "dependencies": {
+    "@market/core": "0.1.0"
+  }
+}

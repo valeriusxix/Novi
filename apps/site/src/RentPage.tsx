@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { stroopsToXlm, xlmToStroops } from '../../../packages/core/src/index.ts'
+import { stroopsToXlm, xlmToStroops } from '@market/core'
 import { useAuction, useLive } from './chain.ts'
 import { RELAY_URL } from './config.ts'
 import { useNow } from './now.ts'

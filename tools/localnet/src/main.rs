@@ -121,7 +121,12 @@ impl Network {
         match method {
             "getHealth" => Ok(json!({ "status": "healthy", "latestLedger": l.sequence, "oldestLedger": 1, "ledgerRetentionWindow": 120960 })),
             "getNetwork" => Ok(json!({ "passphrase": PASSPHRASE, "protocolVersion": 25 })),
-            "getLatestLedger" => Ok(json!({ "id": format!("{:064x}", l.sequence), "protocolVersion": 25, "sequence": l.sequence, "closeTime": l.closed_at.to_string() })),
+            "getLatestLedger" => {
+                // Nobody here looks inside these two, but the SDK wants to read them.
+                let header = LedgerHeader { ledger_version: 25, ledger_seq: l.sequence, scp_value: StellarValue { close_time: TimePoint(l.closed_at), ..Default::default() }, ..Default::default() };
+                let meta = LedgerCloseMeta::V0(LedgerCloseMetaV0 { ledger_header: LedgerHeaderHistoryEntry { header: header.clone(), ..Default::default() }, ..Default::default() });
+                Ok(json!({ "id": format!("{:064x}", l.sequence), "protocolVersion": 25, "sequence": l.sequence, "closeTime": l.closed_at.to_string(), "headerXdr": b64(&header), "metadataXdr": b64(&meta) }))
+            }
             "getLedgerEntries" => {
                 let keys = p["keys"].as_array().ok_or("keys is missing")?;
                 let mut entries = vec![];
@@ -151,7 +156,7 @@ impl Network {
                         "transactionData": b64(&sim.data),
                         "minResourceFee": sim.data.resource_fee.to_string(),
                         "results": [{ "auth": sim.auth.iter().map(b64).collect::<Vec<_>>(), "xdr": b64(&sim.result) }],
-                        "events": [],
+                        "events": sim.events.into_iter().map(|event| b64(&DiagnosticEvent { in_successful_contract_call: true, event })).collect::<Vec<_>>(),
                         "latestLedger": l.sequence,
                     }),
                     Err(error) => json!({ "error": error, "events": [], "latestLedger": l.sequence }),

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { nativeToScVal, scValToNative } from '@stellar/stellar-sdk'
-import { MarketContract, rpcServer, type Auction, type MarketHost } from '../../../packages/core/src/index.ts'
+import { MarketContract, rpcServer, type Auction, type MarketHost } from '@market/core'
 import { IS_LOCAL, MARKET } from './config.ts'
 
 export const server = rpcServer()
@@ -74,7 +74,7 @@ export async function auctionSteps(a: Auction): Promise<Step[]> {
   const startLedger = Math.max(oldestLedger + 1, latestLedger - Math.ceil((age / LEDGER_SECONDS) * 1.1) - 20)
   const endLedger = Math.min(latestLedger + 1, startLedger + AUCTION_LEDGERS + Math.ceil((age / LEDGER_SECONDS) * 0.2))
   if (endLedger <= startLedger) return []
-  const topics = [['*', nativeToScVal(a.id, { type: 'u32' }).toXDR('base64')]]
+  const topics = [['*', nativeToScVal(a.id, { type: 'u32' }).toXdr('base64')]]
   const { events } = await server.getEvents({ startLedger, endLedger, filters: [{ type: 'contract', contractIds: [MARKET], topics }], limit: 100 })
   return events
     .map((e) => {

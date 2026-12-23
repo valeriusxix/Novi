@@ -1,4 +1,4 @@
-import { BEACON, roundTime, type Auction } from '../../../packages/core/src/index.ts'
+import { BEACON, roundTime, type Auction } from '@market/core'
 import { auctionSteps, isLive, market, useAuction, useLive, type Step } from './chain.ts'
 import { useNow } from './now.ts'
 import { describe, Round, shownFrom } from './Round.tsx'

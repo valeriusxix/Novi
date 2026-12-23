@@ -1,6 +1,8 @@
 import {
   Account,
   Address,
+  authorizeEntry,
+  authorizeInvocation,
   BASE_FEE,
   Contract,
   Keypair,
@@ -48,8 +50,11 @@ export class TxRejectedError extends Error {
   constructor(
     message: string,
     readonly hash?: string,
-    /** Refused only because another transaction from the account used its sequence number first. */
-    readonly staleSequence = false,
+    /**
+     * Another transaction got in first: it used the account's sequence number,
+     * or changed what this one was tried out against. Worth another try.
+     */
+    readonly overtaken = false,
   ) {
     super(message)
   }
@@ -152,7 +157,7 @@ export async function submitTx(
         const ok = res as rpc.Api.GetSuccessfulTransactionResponse
         return { hash: ref.hash, returnValue: ok.returnValue ? scValToNative(ok.returnValue) : undefined, ledger: ok.ledger }
       }
-      if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash)
+      if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash, true)
       if (outcome === 'expired') throw new TxRejectedError(`transaction ${ref.hash} expired before a ledger took it (${why})`, ref.hash)
     }
     if (Date.now() > giveUpAt) throw new TxUnknownError(ref, why)
@@ -169,15 +174,18 @@ export interface SendOptions {
   onSigned?: (tx: TxRef) => void | Promise<void>
   /** A Soroban operation is simulated first to get its resources and fee. Classic ones are not. */
   soroban?: boolean
+  /** The most the network may ask for a Soroban operation, in stroops. Default: whatever it asks. */
+  maxFee?: number
   /** Ledger entries for operations that take them from the footprint (extending their life). */
   sorobanData?: xdr.SorobanTransactionData
 }
 
 /** Find out a Soroban transaction's resources and fee by running it on the RPC, without sending it. */
-async function prepare(server: rpc.Server, tx: Transaction): Promise<Transaction> {
+async function prepare(server: rpc.Server, tx: Transaction, maxFee = Infinity): Promise<Transaction> {
   const sim = await server.simulateTransaction(tx)
   // The contract refuses the call as things stand. Unlike an RPC that does not answer, that is a definite no.
   if (rpc.Api.isSimulationError(sim)) throw new TxRejectedError(`the call was refused before it was sent: ${sim.error}`)
+  if (Number(sim.minResourceFee) > maxFee) throw new TxRejectedError(`the call would cost ${sim.minResourceFee} stroops in fees, which is more than allowed`)
   return rpc.assembleTransaction(tx, sim).build()
 }
 
@@ -190,14 +198,14 @@ export async function sendOp(server: rpc.Server, signer: Keypair, op: xdr.Operat
       .setTimeout(TX_VALID_SECONDS)
     if (opts.sorobanData) builder.setSorobanData(opts.sorobanData)
     const built = builder.build()
-    const tx = opts.soroban === false ? built : await prepare(server, built)
+    const tx = opts.soroban === false ? built : await prepare(server, built, opts.maxFee)
     tx.sign(signer)
     await opts.onSigned?.({ hash: Buffer.from(tx.hash()).toString('hex'), maxTime: Number(tx.timeBounds!.maxTime) })
     try {
       return await submitTx(server, tx)
     } catch (e) {
-      // Another transaction from this account got in first: build it again with the next sequence number.
-      if (!(e instanceof TxRejectedError && e.staleSequence) || attempt >= 3) throw e
+      // Build it again. If the contract now refuses it, trying it out says so, and why.
+      if (!(e instanceof TxRejectedError && e.overtaken) || opts.soroban === false || attempt >= 3) throw e
       await pause(1000)
     }
   }
@@ -298,4 +306,116 @@ export async function friendbot(publicKey: string): Promise<void> {
   const body = await res.text()
   if (/already funded|createAccountAlreadyExist|op_already_exists/i.test(body)) return
   throw new Error(`Friendbot failed for ${publicKey}: ${res.status} ${body.slice(0, 200)}`)
+}
+
+// ── Who sends a call ─────────────────────────────────────────────────────────
+
+/** Somebody who can make a contract call: with their own transaction, or through somebody who pays the fee. */
+export interface Caller {
+  /** The account whose authorization the call carries. */
+  readonly address: string
+  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[]): Promise<SentTx>
+}
+
+/** Sends its own transactions, one after the other, because each takes the account's next sequence number. */
+export class KeyCaller implements Caller {
+  private last: Promise<unknown> = Promise.resolve()
+  readonly address: string
+
+  constructor(readonly key: Keypair) {
+    this.address = key.publicKey()
+  }
+
+  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[]): Promise<SentTx> {
+    return this.inTurn(() => invoke(server, this.key, contractId, fn, args))
+  }
+
+  /** Do something else that uses this account's sequence number. */
+  inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const mine = this.last.then(work)
+    this.last = mine.catch(() => undefined)
+    return mine
+  }
+}
+
+/** A call that somebody else may send: its account's signature is inside, for this call only and not for long. */
+export interface SignedCall {
+  fn: string
+  /** ScVals and SorobanAuthorizationEntries, base64 */
+  args: string[]
+  auth: string[]
+}
+
+/** How long a signed call can be sent, in ledgers: about five minutes. */
+const SIGNED_FOR_LEDGERS = 60
+
+/** Sign a call that asks for this account's authorization, for somebody else to send. */
+export async function signCall(server: rpc.Server, key: Keypair, contractId: string, fn: string, args: xdr.ScVal[], passphrase = TESTNET.passphrase): Promise<SignedCall> {
+  const op = Operation.invokeContractFunction({ contract: contractId, function: fn, args })
+  // Some other account's transaction, so that the call has to ask for this one's signature. It need not exist.
+  const tx = new TransactionBuilder(new Account(Keypair.random().publicKey(), '0'), { fee: BASE_FEE, networkPassphrase: passphrase }).addOperation(op).setTimeout(60).build()
+  const sim = await server.simulateTransaction(tx)
+  if (rpc.Api.isSimulationError(sim)) throw new TxRejectedError(`the call was refused before it was sent: ${sim.error}`)
+  const until = sim.latestLedger + SIGNED_FOR_LEDGERS
+  const entries = sim.result?.auth ?? []
+  const auth = await Promise.all(entries.map((e) => authorizeEntry(e, key, until, passphrase)))
+  return { fn, args: args.map((a) => a.toXdr('base64')), auth: auth.map((e) => e.toXdr('base64')) }
+}
+
+/**
+ * The same without trying the call first, for one that cannot work yet: a bid
+ * whose deposit is about to be paid. It covers the call itself and nothing it
+ * may lead to, so it cannot take money from the account.
+ */
+export async function signCallUntried(server: rpc.Server, key: Keypair, contractId: string, fn: string, args: xdr.ScVal[], passphrase = TESTNET.passphrase): Promise<SignedCall> {
+  const { sequence } = await server.getLatestLedger()
+  const invocation = new xdr.SorobanAuthorizedInvocation({
+    function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+      new xdr.InvokeContractArgs({ contractAddress: new Address(contractId).toScAddress(), functionName: fn, args }),
+    ),
+    subInvocations: [],
+  })
+  const entry = await authorizeInvocation({ signer: key, validUntilLedgerSeq: sequence + SIGNED_FOR_LEDGERS, invocation, publicKey: key.publicKey(), networkPassphrase: passphrase, authV2: false })
+  return { fn, args: args.map((a) => a.toXdr('base64')), auth: [entry.toXdr('base64')] }
+}
+
+/**
+ * Send a call that somebody else signed, and pay the fee for it. The caller
+ * decides which contract is called and must check `call.fn`.
+ *
+ * Every signature inside has to be an account's own, and none of `ours`: an
+ * empty list, or one that leaves it to the sender, would have the sender's
+ * signature on the transaction count for the call as well.
+ */
+export async function sendSignedCall(server: rpc.Server, payer: Keypair, contractId: string, call: SignedCall, opts: SendOptions & { ours?: string[] } = {}): Promise<SentTx> {
+  const auth = call.auth.map((e) => xdr.SorobanAuthorizationEntry.fromXdr(e, 'base64'))
+  const ours = new Set([payer.publicKey(), ...(opts.ours ?? [])])
+  if (auth.length === 0 || auth.some((e) => ours.has(signerOf(e) ?? payer.publicKey()))) throw new TxRejectedError('the call must be signed by the account it is for')
+  const args = call.args.map((a) => xdr.ScVal.fromXdr(a, 'base64'))
+  const func = xdr.HostFunction.hostFunctionTypeInvokeContract(new xdr.InvokeContractArgs({ contractAddress: new Address(contractId).toScAddress(), functionName: call.fn, args }))
+  return sendOp(server, payer, Operation.invokeHostFunction({ func, auth }), opts)
+}
+
+/** The account whose signature an entry holds, or undefined if it leaves that to the sender. */
+function signerOf({ credentials: c }: xdr.SorobanAuthorizationEntry): string | undefined {
+  if (c.type === 'sorobanCredentialsAddress') return Address.fromScAddress(c.address.address).toString()
+  if (c.type === 'sorobanCredentialsAddressV2') return Address.fromScAddress(c.addressV2.address).toString()
+  return undefined
+}
+
+/** Has somebody else (the operator of a market) send its calls and pay their fees. */
+export class SponsoredCaller implements Caller {
+  readonly address: string
+
+  constructor(
+    readonly key: Keypair,
+    /** Takes a signed call and answers with what became of it. */
+    private readonly pass: (call: SignedCall) => Promise<SentTx>,
+  ) {
+    this.address = key.publicKey()
+  }
+
+  async call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[]): Promise<SentTx> {
+    return this.pass(await signCall(server, this.key, contractId, fn, args))
+  }
 }

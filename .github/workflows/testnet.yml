@@ -7,13 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       private:
-        description: Fund the agent through the private pool (otherwise directly)
+        description: Give an agent its money through the private pool (otherwise directly)
         type: boolean
         default: true
       model:
         description: Also run a small language model job on the hosts
         type: boolean
         default: false
+      site:
+        description: Also have a job done through the site, in a browser
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -42,7 +46,7 @@ jobs:
             contracts
             tools/private-fund
       - run: npm ci
-      - run: npm run build:contracts -- --check
+      - run: npm run build:contracts
       - name: Build the private pool tool
         if: inputs.private
         run: npm run build:fund
@@ -51,20 +55,21 @@ jobs:
       - name: Install the small language model runtime
         if: inputs.model
         run: npm install --no-save @huggingface/transformers@3.8.1
-      - name: Full flow, from sealed bids to audited receipts
+      - name: Six jobs end to end, two of them over x402
         env:
           MARKET_E2E_FUND: ${{ inputs.private && 'pool' || 'plain' }}
           MARKET_HOST_MODEL: ${{ inputs.model && 'HuggingFaceTB/SmolLM2-135M-Instruct' || '' }}
         run: npm run testnet:e2e 2>&1 | tee test.log
       - name: The site, in a browser
+        if: hashFiles('scripts/site-check.ts') != '' && inputs.site
         run: npx tsx scripts/site-check.ts 2>&1 | tee site.log
       - name: Summary
         if: always()
         run: |
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat setup.log test.log site.log 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+          grep -hv '^    \[server\]' setup.log test.log site.log 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-      # Receipts, public ids and pictures of the site (no keys).
+      # What happened, public ids and pictures of the site (no keys).
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

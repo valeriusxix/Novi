@@ -1,6 +1,6 @@
 import { Keypair } from '@stellar/stellar-sdk'
 import { describe, expect, it } from 'vitest'
-import { signReceipt, type Auction, type Receipt } from '../../../packages/core/src/index.ts'
+import { signReceipt, type Auction, type Receipt } from '@market/core'
 import { fromText, toText } from './receipts.ts'
 import { shownFrom } from './Round.tsx'
 import { ago, standing } from './words.ts'

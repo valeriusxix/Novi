@@ -1,37 +1,38 @@
 //! What the market stores, and the ways it can refuse a call.
 use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Symbol, Vec};
 
+/// Numbered from 100, because the token has errors up to 13 of its own and a call can fail with either.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Error {
-    InvalidConfig = 1,
-    InvalidAmount = 2,
+    InvalidConfig = 100,
+    InvalidAmount = 101,
     /// The money the operator says was paid in is not there.
-    NotPaidIn = 3,
+    NotPaidIn = 102,
 
-    HostNotFound = 10,
-    AccountInUse = 11,
-    LabelTooLong = 12,
-    Suspended = 13,
+    HostNotFound = 110,
+    AccountInUse = 111,
+    LabelTooLong = 112,
+    Suspended = 113,
 
-    JobNotFound = 20,
-    InvalidTerms = 21,
-    BiddingClosed = 22,
-    BiddingOpen = 23,
-    JobFull = 24,
-    AlreadyBid = 25,
-    InvalidBid = 26,
-    OwnJob = 27,
+    JobNotFound = 120,
+    InvalidTerms = 121,
+    BiddingClosed = 122,
+    BiddingOpen = 123,
+    JobFull = 124,
+    AlreadyBid = 125,
+    InvalidBid = 126,
+    OwnJob = 127,
 
-    WrongState = 30,
-    InvalidOutcome = 31,
-    OverTheLock = 32,
-    ProofFailed = 33,
-    TooEarly = 34,
-    TooLate = 35,
-    InvalidStars = 36,
-    TooLong = 37,
+    WrongState = 130,
+    InvalidOutcome = 131,
+    OverTheLock = 132,
+    ProofFailed = 133,
+    TooEarly = 134,
+    TooLate = 135,
+    InvalidStars = 136,
+    TooLong = 137,
 }
 
 /// What the market is set up with.
@@ -123,8 +124,9 @@ pub struct Terms {
     /// Commitment to the budget, which stays sealed until bidding ends.
     pub budget: BytesN<32>,
     pub weights: Weights,
-    /// Seconds bidding stays open.
-    pub window: u32,
+    /// Bids are taken before this time. The client picks the moment and not a
+    /// length, because its budget is sealed until then.
+    pub closes_at: u64,
     /// The most seconds a host may ask for the job.
     pub max_time: u32,
     /// Seconds the client has to look at the result. If it says nothing, the host is paid.
@@ -173,8 +175,6 @@ pub struct Job {
     pub client: Address,
     pub terms: Terms,
     pub opened_at: u64,
-    /// Bids are taken before this time.
-    pub closes_at: u64,
     /// The beacon round that opens the seals.
     pub round: u64,
     /// What each bidder puts up, and what a client that rejects a result does.

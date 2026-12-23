@@ -1,4 +1,4 @@
-import { parseReceiptList, type SignedReceipt } from '../../../packages/core/src/index.ts'
+import { parseReceiptList, type SignedReceipt } from '@market/core'
 
 /** The receipts of one payment channel, as the site saves and reads them. */
 export interface ReceiptFile {

@@ -1,4 +1,4 @@
-import { stroopsToXlm, type Auction } from '../../../packages/core/src/index.ts'
+import { stroopsToXlm, type Auction } from '@market/core'
 
 export const xlm = (stroops: bigint | string) => `${stroopsToXlm(BigInt(stroops))} XLM`
 

@@ -1,65 +1,61 @@
 /**
  * Sets the market up on testnet (or on the local network that `npm run local` starts):
  *
- *   1. makes the admin, relay and renter accounts, funded by Friendbot
- *   2. uploads the contracts and deploys the market
- *   3. registers five demo hosts, each with its own owner, key, bond and price,
- *      and verifies them (which stands in for hardware attestation)
+ *   1. makes accounts for the admin, the operator, the judge and a client, funded by Friendbot
+ *   2. uploads and deploys the market contract
+ *   3. has five demo hosts join, each with an account and prices of its own,
+ *      and marks them verified (which stands in for a check of their hardware)
  *
  * Run `npm run build:contracts` first. Safe to run again: it reuses what exists.
  */
 import { readFileSync } from 'node:fs'
 import { Keypair } from '@stellar/stellar-sdk'
-import {
-  BEACON,
-  configScVal,
-  contractLink,
-  deployContract,
-  friendbot,
-  MarketContract,
-  rpcServer,
-  sealKeyFrom,
-  uploadWasm,
-  XLM_SAC_TESTNET,
-  xlmToStroops,
-} from '../packages/core/src/index.ts'
-import { key, load, logTx, save } from './lib/state.ts'
+import { BEACON, calls, configScVal, contractLink, deployContract, friendbot, KeyCaller, MarketContract, rpcServer, sealKeyFrom, uploadWasm, XLM_SAC_TESTNET, xlmToStroops } from '@market/core'
+import { HostClient } from '@market/sdk'
+import { judgeKeyFrom } from '@market/judge'
+import { sponsorOf } from '../apps/operator/src/sponsor.ts'
+import { key, load, logTx, save, type DemoHost } from './lib/state.ts'
 
-/** Each is the best at something, as machines are, so it depends on the job who wins. */
-const DEMO_HOSTS = ['primes=0.004,hash=0.0085,generate=0.009', 'primes=0.005,hash=0.005,generate=0.0065', 'primes=0.0062,hash=0.0042,generate=0.008', 'primes=0.0075,hash=0.0061,generate=0.0055', 'primes=0.009,hash=0.007,generate=0.0045'].map(
-  (price) => ({ hardware: 'Demo host (attestation mocked)', price }),
-)
-/** What a host that wins and does not show up loses. */
-const STAKE = xlmToStroops('5')
-const BOND = xlmToStroops('20')
-
-const wasm = (name: string) => readFileSync(new URL(`../contracts/target/wasm32v1-none/release/${name}.wasm`, import.meta.url))
+/** Each is good at something, or quick, or cheap, so who wins depends on the job and on what its client cares about. */
+const DEMO_HOSTS: Omit<DemoHost, 'key'>[] = [
+  { name: 'Tidewater', hardware: 'Demo host, 2 vCPU', price: 'primes=0.3,hash=0.3,generate=0.4', pace: 5 },
+  { name: 'Halfmoon', hardware: 'Demo host, 4 vCPU', price: 'primes=0.5,hash=0.25,generate=0.3', pace: 3 },
+  { name: 'Umbra', hardware: 'Demo host, 4 vCPU', price: 'primes=0.6,hash=0.2,generate=0.35', pace: 4 },
+  { name: 'Regolith', hardware: 'Demo host, 2 vCPU', price: 'primes=0.4,hash=0.35,generate=0.25', pace: 6 },
+  { name: 'Perigee', hardware: 'Demo host, 8 vCPU', price: 'primes=0.8,hash=0.4,generate=0.5', pace: 2 },
+]
+/** Hundredths of a percent of each payment to a host. */
+const FEE_BPS = 100
+/** A job of this price counts in full towards a rating. */
+const RATING_UNIT = xlmToStroops('1')
 
 const s = load()
 const server = rpcServer()
 
 console.log('Accounts')
-for (const host of DEMO_HOSTS.slice(s.hosts.length)) s.hosts.push({ ...host, key: Keypair.random().secret(), owner: Keypair.random().secret() })
-const [admin, relay, renter] = (['admin', 'relay', 'renter'] as const).map((role) => key(s, role))
+for (const host of DEMO_HOSTS.slice(s.hosts.length)) s.hosts.push({ ...host, key: Keypair.random().secret() })
+const [admin, operator, judge, client] = (['admin', 'operator', 'judge', 'client'] as const).map((role) => key(s, role))
 save(s)
-const accounts = [admin, relay, renter, ...s.hosts.flatMap((h) => [h.key, h.owner].map((k) => Keypair.fromSecret(k)))]
+const accounts = [admin, operator, sponsorOf(operator), judge, client, ...s.hosts.map((h) => Keypair.fromSecret(h.key))]
 for (let i = 0; i < accounts.length; i += 4) await Promise.all(accounts.slice(i, i + 4).map((k) => friendbot(k.publicKey())))
-console.log(`  admin   ${admin.publicKey()}\n  relay   ${relay.publicKey()}\n  renter  ${renter.publicKey()}\n  and ${s.hosts.length} hosts, each with an owner`)
+console.log(`  admin     ${admin.publicKey()}\n  operator  ${operator.publicKey()}\n  judge     ${judge.publicKey()}\n  client    ${client.publicKey()}\n  and ${s.hosts.length} hosts`)
 
-console.log('Contracts')
-const channel = await uploadWasm(server, admin, wasm('channel'))
-if (channel.tx) logTx(s, 'upload the payment channel code', channel.tx)
-const code = await uploadWasm(server, admin, wasm('market'))
+console.log('Contract')
+const wasm = readFileSync(new URL('../contracts/target/wasm32v1-none/release/market.wasm', import.meta.url))
+const code = await uploadWasm(server, admin, wasm)
 if (code.tx) logTx(s, 'upload the market code', code.tx)
 if (s.market?.wasm !== code.wasmHash) {
   // A market that runs older code is replaced, so that fixes reach the network.
   const { contractId, tx } = await deployContract(server, admin, code.wasmHash, [
     configScVal({
       admin: admin.publicKey(),
-      relay: relay.publicKey(),
+      operator: operator.publicKey(),
+      judge: judge.publicKey(),
       token: XLM_SAC_TESTNET,
-      sealKey: sealKeyFrom(relay.rawSecretKey()).publicKey,
-      stake: STAKE,
+      sealKey: sealKeyFrom(operator.rawSecretKey()).publicKey,
+      judgeKey: judgeKeyFrom(judge).publicKey,
+      feeBps: FEE_BPS,
+      ratingUnit: RATING_UNIT,
       beaconGenesis: BEACON.genesis,
       beaconPeriod: BEACON.period,
     }),
@@ -72,13 +68,14 @@ console.log(`  market ${s.market.id}\n    ${contractLink(s.market.id)}`)
 
 console.log('Hosts')
 const market = new MarketContract(server, s.market.id)
-// One after the other: two that are sent together would both be simulated with the same next id.
+const asAdmin = new KeyCaller(admin)
+// One after the other: two that are sent together would both be tried with the same next id.
 for (const host of s.hosts) {
   if (host.id !== undefined) continue
-  const { id, hash } = await market.registerHost(Keypair.fromSecret(host.owner), Keypair.fromSecret(host.key), host.hardware, BOND)
+  const { id, hash } = await new HostClient({ market, key: Keypair.fromSecret(host.key) }).register(host.name, host.hardware)
   host.id = id
-  logTx(s, `register host ${id}: ${host.hardware}`, hash)
+  logTx(s, `host ${id} joins: ${host.name}`, hash)
 }
-const listed = new Set((await market.hosts()).map((h) => h.id))
-for (const host of s.hosts) if (!listed.has(host.id!)) logTx(s, `verify host ${host.id}`, (await market.setVerified(admin, host.id!, true)).hash)
+const verified = new Set((await market.hosts()).filter((h) => h.verified).map((h) => h.id))
+for (const host of s.hosts) if (!verified.has(host.id!)) logTx(s, `verify host ${host.id}`, (await market.send(asAdmin, calls.setVerified(host.id!, true))).hash)
 console.log(`  ${s.hosts.length} hosts can bid`)

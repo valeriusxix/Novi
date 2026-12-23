@@ -1,10 +1,8 @@
 import { Account, Asset, Keypair, Networks, Operation, rpc, SorobanDataBuilder, StrKey, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk'
 import { describe, expect, it } from 'vitest'
 import {
-  ChannelNotFoundError,
   extendContractTtl,
   invoke,
-  readChannel,
   sendClassicOp,
   submitTx,
   txOutcome,
@@ -132,7 +130,7 @@ describe('looking a transaction up later', () => {
 })
 
 describe('contract data', () => {
-  const channel = StrKey.encodeContract(Buffer.alloc(32, 7))
+  const contract = StrKey.encodeContract(Buffer.alloc(32, 7))
 
   function sorobanData(tx: Transaction): xdr.SorobanTransactionData {
     const envelope = tx.toEnvelope()
@@ -149,7 +147,7 @@ describe('contract data', () => {
         return { id: '1', latestLedger: 1, events: [], _parsed: true, minResourceFee: '100', transactionData: new SorobanDataBuilder(sorobanData(tx)) }
       },
     })
-    await extendContractTtl(f.server, key, channel, 'ab'.repeat(32), 1000)
+    await extendContractTtl(f.server, key, contract, 'ab'.repeat(32), 1000)
     expect(built!.operations[0]).toMatchObject({ type: 'extendFootprintTtl', extendTo: 1000 })
     expect(sorobanData(built!).resources.footprint.readOnly.map((k) => k.type)).toEqual(['contractData', 'contractCode'])
   })
@@ -157,18 +155,10 @@ describe('contract data', () => {
   it('a call the contract refuses is a definite no, and is never sent', async () => {
     const f = fakeRpc(['PENDING'], ['SUCCESS'])
     Object.assign(f.server, { simulateTransaction: async () => ({ id: '1', latestLedger: 1, events: [], _parsed: true, error: 'HostError: Error(Contract, #4)' }) })
-    const err = await invoke(f.server, key, channel, 'close_start').catch((e: unknown) => e)
+    const err = await invoke(f.server, key, contract, 'close_start').catch((e: unknown) => e)
     expect(err).toBeInstanceOf(TxRejectedError)
     expect((err as Error).message).toContain('Error(Contract, #4)')
     expect(f.sent).toEqual([])
-  })
-
-  it('a channel that does not exist is told apart from an RPC that does not answer', async () => {
-    const empty = { getLedgerEntries: async () => ({ entries: [], latestLedger: 5 }) } as unknown as rpc.Server
-    await expect(readChannel(empty, channel)).rejects.toThrow(ChannelNotFoundError)
-    const down = { getLedgerEntries: async () => Promise.reject(new Error('rpc down')) } as unknown as rpc.Server
-    await expect(readChannel(down, channel)).rejects.toThrow('rpc down')
-    await expect(readChannel(down, channel)).rejects.not.toThrow(ChannelNotFoundError)
   })
 })
 
