@@ -1,9 +1,11 @@
-import { Account, Asset, Keypair, Networks, Operation, rpc, SorobanDataBuilder, StrKey, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk'
+import { Account, Asset, Keypair, nativeToScVal, Networks, Operation, rpc, SorobanDataBuilder, StrKey, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk'
 import { describe, expect, it } from 'vitest'
 import {
   extendContractTtl,
   invoke,
+  readFrom,
   sendClassicOp,
+  simulateCall,
   submitTx,
   txOutcome,
   TX_VALID_SECONDS,
@@ -150,6 +152,26 @@ describe('contract data', () => {
     await extendContractTtl(f.server, key, contract, 'ab'.repeat(32), 1000)
     expect(built!.operations[0]).toMatchObject({ type: 'extendFootprintTtl', extendTo: 1000 })
     expect(sorobanData(built!).resources.footprint.readOnly.map((k) => k.type)).toEqual(['contractData', 'contractCode'])
+  })
+
+  it('is never read as it was before the last thing we did', async () => {
+    const f = fakeRpc(['PENDING'], ['SUCCESS']) // in ledger 7
+    const answers = [5, 6, 7]
+    const asked: number[] = []
+    const simulateTransaction = async () => {
+      const latestLedger = answers[Math.min(asked.length, answers.length - 1)]
+      asked.push(latestLedger)
+      return { id: '1', latestLedger, events: [], _parsed: true, transactionData: {}, result: { auth: [], retval: nativeToScVal(latestLedger, { type: 'u32' }) } }
+    }
+    Object.assign(f.server, { simulateTransaction })
+    const read = () => simulateCall(f.server, key.publicKey(), contract, 'count')
+    expect(await read()).toBe(5) // nothing was done yet, so any answer will do
+    await submitTx(f.server, signedTx(), { pollMs: 1 })
+    expect(await read()).toBe(7)
+    expect(asked).toEqual([5, 6, 7])
+    readFrom(f.server, 1_000_000) // nonsense does not hold anybody up
+    expect(await read()).toBe(7)
+    expect(asked).toHaveLength(4)
   })
 
   it('a call the contract refuses is a definite no, and is never sent', async () => {

@@ -62,7 +62,7 @@ export class Desk {
       })
       if (!payment) return { price, about: 'Puts up the job. The money goes into escrow in the market contract.' }
       const { result, receipt } = await till.take(payment.payload, price, (spend) => refusable(() => spend(calls.postPaid(client, terms, budgetBox, sealedJob))))
-      return { body: { job: Number(result.returnValue), hash: result.hash }, receipt }
+      return { body: { job: Number(result.returnValue), hash: result.hash, ledger: result.ledger }, receipt }
     })
   }
 
@@ -86,10 +86,11 @@ export class Desk {
         if (!payment) return { price, about: `Bids for job ${jobId}. The money is the deposit, and stays the host's own in the market.` }
         const { receipt } = await till.take(payment.payload, price, (spend) => refusable(() => spend(calls.topUpPaid(hostId, missing))))
         // From here on the money is the host's, whatever becomes of the bid.
-        const { hash } = await this.sendSigned(call)
-        return { body: { hash }, receipt }
+        const { hash, ledger } = await this.sendSigned(call)
+        return { body: { hash, ledger }, receipt }
       }
-      return { body: { hash: (await this.sendSigned(call)).hash } }
+      const { hash, ledger } = await this.sendSigned(call)
+      return { body: { hash, ledger } }
     })
   }
 

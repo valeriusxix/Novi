@@ -8,7 +8,8 @@
     "market-mcp": "./bin/market-mcp.mjs"
   },
   "scripts": {
-    "start": "tsx src/server.ts"
+    "start": "tsx src/server.ts",
+    "test": "vitest run"
   },
   "dependencies": {
     "@market/core": "0.1.0",

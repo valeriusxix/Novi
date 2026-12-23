@@ -3,7 +3,7 @@ import type { PaymentRequired, PaymentRequirements } from '@x402/core/types'
 import { createEd25519Signer } from '@x402/stellar'
 import { ExactStellarScheme } from '@x402/stellar/exact/client'
 import type { Keypair } from '@stellar/stellar-sdk'
-import { calls, signCallUntried, TESTNET, type Job, type Offer } from '@market/core'
+import { calls, readFrom, signCallUntried, TESTNET, type Job, type Offer } from '@market/core'
 import type { MarketClient, PostedJob, Posting } from './client.ts'
 import type { HostClient } from './host.ts'
 import { operatorUrl, readAnswer } from './http.ts'
@@ -73,6 +73,7 @@ export async function postOverX402(client: MarketClient, p: Posting, opts: X402O
     sealedJob: hex(sealedJob),
   }
   const { data, payment } = await paid(`${operatorUrl(opts.operator)}/x402/jobs`, body, client.key, { payTo: client.market.id, asset: token, most: terms.lock }, opts)
+  readFrom(client.market.server, data.ledger)
   return { id: Number(data.job), hash: String(data.hash), full, payment }
 }
 
@@ -82,5 +83,6 @@ export async function bidOverX402(host: HostClient, job: Job, offer: Offer, opts
   const { fn, args } = calls.bid(job.id, await host.id(), await host.seal(job, offer), opts.standby ?? true)
   const body = await signCallUntried(host.market.server, host.key, host.market.id, fn, args)
   const { data, payment } = await paid(`${operatorUrl(opts.operator)}/x402/jobs/${job.id}/bids`, body, host.key, { payTo: host.market.id, asset: token, most: job.deposit }, opts)
+  readFrom(host.market.server, data.ledger)
   return { hash: String(data.hash), payment }
 }

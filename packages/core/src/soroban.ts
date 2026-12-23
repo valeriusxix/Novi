@@ -155,6 +155,7 @@ export async function submitTx(
       const outcome = outcomeOf(res, ref)
       if (outcome === 'success') {
         const ok = res as rpc.Api.GetSuccessfulTransactionResponse
+        readFrom(server, ok.ledger)
         return { hash: ref.hash, returnValue: ok.returnValue ? scValToNative(ok.returnValue) : undefined, ledger: ok.ledger }
       }
       if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash, 'state')
@@ -180,9 +181,32 @@ export interface SendOptions {
   sorobanData?: xdr.SorobanTransactionData
 }
 
+/** The ledger of the latest thing we know to have happened, for each connection to an RPC. */
+const known = new WeakMap<rpc.Server, number>()
+
+/** What this connection reads from now on is at least as new as this ledger. */
+export function readFrom(server: rpc.Server, ledger: unknown): void {
+  if (typeof ledger === 'number' && ledger > (known.get(server) ?? 0)) known.set(server, ledger)
+}
+
+/**
+ * Try a transaction out. A public RPC is several machines, and one can be a
+ * few ledgers behind the one that just told us about a transaction. So if the
+ * answer is older than that, ask again: whoever posts a job finds it there.
+ */
+async function simulate(server: rpc.Server, tx: Transaction, pollMs = 1000): Promise<rpc.Api.SimulateTransactionResponse> {
+  for (let tries = 1; ; tries++) {
+    const sim = await server.simulateTransaction(tx)
+    const behind = (known.get(server) ?? 0) - sim.latestLedger
+    // Further behind than that, it is not catching up any more, or we were told nonsense.
+    if (!(behind > 0 && behind <= 20) || tries >= 20) return sim
+    await pause(pollMs)
+  }
+}
+
 /** Find out a Soroban transaction's resources and fee by running it on the RPC, without sending it. */
 async function prepare(server: rpc.Server, tx: Transaction, maxFee = Infinity): Promise<Transaction> {
-  const sim = await server.simulateTransaction(tx)
+  const sim = await simulate(server, tx)
   // The contract refuses the call as things stand. Unlike an RPC that does not answer, that is a definite no.
   if (rpc.Api.isSimulationError(sim)) throw new TxRejectedError(`the call was refused before it was sent: ${sim.error}`)
   if (Number(sim.minResourceFee) > maxFee) throw new TxRejectedError(`the call would cost ${sim.minResourceFee} stroops in fees, which is more than allowed`)
@@ -250,7 +274,7 @@ export async function simulateCall(
     .addOperation(Operation.invokeContractFunction({ contract: contractId, function: fn, args }))
     .setTimeout(60)
     .build()
-  const sim = await server.simulateTransaction(tx)
+  const sim = await simulate(server, tx)
   if (rpc.Api.isSimulationError(sim)) throw new Error(`simulate ${fn}: ${sim.error}`)
   const retval = sim.result?.retval
   return retval ? scValToNative(retval) : undefined
@@ -357,7 +381,7 @@ export async function signCall(server: rpc.Server, key: Keypair, contractId: str
   const op = Operation.invokeContractFunction({ contract: contractId, function: fn, args })
   // Some other account's transaction, so that the call has to ask for this one's signature. It need not exist.
   const tx = new TransactionBuilder(new Account(Keypair.random().publicKey(), '0'), { fee: BASE_FEE, networkPassphrase: passphrase }).addOperation(op).setTimeout(60).build()
-  const sim = await server.simulateTransaction(tx)
+  const sim = await simulate(server, tx)
   if (rpc.Api.isSimulationError(sim)) throw new TxRejectedError(`the call was refused before it was sent: ${sim.error}`)
   const until = sim.latestLedger + SIGNED_FOR_LEDGERS
   const entries = sim.result?.auth ?? []
@@ -419,6 +443,8 @@ export class SponsoredCaller implements Caller {
   }
 
   async call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[]): Promise<SentTx> {
-    return this.pass(await signCall(server, this.key, contractId, fn, args))
+    const sent = await this.pass(await signCall(server, this.key, contractId, fn, args))
+    readFrom(server, sent.ledger)
+    return sent
   }
 }

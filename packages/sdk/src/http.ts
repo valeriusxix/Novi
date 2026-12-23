@@ -30,7 +30,7 @@ export function sponsoredBy(operator: string, key: Keypair, fetchImpl: typeof fe
       body: JSON.stringify(call),
       signal: AbortSignal.timeout(120_000),
     })
-    const { hash, returnValue } = await readAnswer(res)
-    return { hash: String(hash), returnValue }
+    const { hash, returnValue, ledger } = await readAnswer(res)
+    return { hash: String(hash), returnValue, ledger: typeof ledger === 'number' ? ledger : undefined }
   })
 }
