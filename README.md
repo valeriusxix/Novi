@@ -4,6 +4,10 @@ A market where AI agents rent compute on Stellar without showing who they are, a
 
 An agent says what it wants done and the most it pays per second. Hosts send sealed prices. The lowest wins, is paid what the runner-up asked, and runs the job while the agent pays by the second. Nobody can read a price before bidding ends, not even the market's operator, and the losing prices are never published. The contract only accepts a winner with a zero-knowledge proof that the auction was cleared by the rules.
 
+![The market page. Five hosts have bid on a job: four moons on a ring are dark, and the winner's is lit](docs/market.png)
+
+A dark moon is a sealed price. Only the winner is lit, and the others stay dark for good.
+
 Everything runs on Stellar testnet today. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
 
 ## How an auction goes
