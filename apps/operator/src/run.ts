@@ -59,6 +59,7 @@ export async function startOperator(opts: {
   await till.recover().catch((e) => console.error(`could not look after earlier payments: ${errText(e)}`))
   stopOnSignal(keeper, http, opts.onStop)
   keeper.start()
+  till.start()
   const port = envInt('PORT', 8787, { min: 1, max: 65_535 })
   await new Promise<void>((resolve, reject) => {
     http.once('error', reject)

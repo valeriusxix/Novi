@@ -80,6 +80,19 @@ describe('the keeper', () => {
     }
   })
 
+  it('awards a job again when the winner is gone, or calls it off if that takes too long', async () => {
+    const id = await post()
+    await host.bid(await market.job(id), { price: 50n, time: 20 })
+    const again = { bids: 1, standby: 1, due_at: BigInt(now() + 3600) }
+    await pass(32)
+    market.set(id, 'rematch', again)
+    await pass(10)
+    expect(market.calls.at(-1)).toBe('award')
+    market.set(id, 'rematch', { ...again, due_at: BigInt(now() - 60) })
+    await pass(4)
+    expect(market.calls.at(-1)).toBe('cancel')
+  })
+
   it('goes by what the market says now, not by what it saw before', async () => {
     const id = await post()
     market.set(id, 'working', { due_at: BigInt(now() + 20) })

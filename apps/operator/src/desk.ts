@@ -51,7 +51,7 @@ export class Desk {
   /** `POST /x402/jobs`: put up a job, with the money that comes with the request. */
   post(data: Record<string, unknown>, payment?: { payload: PaymentPayload; id: string }): Promise<PaidAnswer> {
     return this.once(payment?.id, async () => {
-      const { market, operator, till } = this.opts
+      const { market, till } = this.opts
       const { client, terms, budgetBox, sealedJob } = readPosting(data)
       const price = await till.price(terms.lock)
       // Whatever the market would refuse is refused here, before anything is paid. That the client may not have the money itself is fine.
@@ -61,7 +61,7 @@ export class Desk {
         if (why) throw new RequestError(400, `the market would refuse this job: ${why}`)
       })
       if (!payment) return { price, about: 'Puts up the job. The money goes into escrow in the market contract.' }
-      const { result, receipt } = await till.take(payment.payload, price, async () => refusable(() => market.send(operator, calls.postPaid(client, terms, budgetBox, sealedJob))))
+      const { result, receipt } = await till.take(payment.payload, price, (spend) => refusable(() => spend(calls.postPaid(client, terms, budgetBox, sealedJob))))
       return { body: { job: Number(result.returnValue), hash: result.hash }, receipt }
     })
   }
@@ -69,7 +69,7 @@ export class Desk {
   /** `POST /x402/jobs/:id/bids`: bid for a job, with the deposit that comes with the request. */
   bid(jobId: number, data: Record<string, unknown>, payment?: { payload: PaymentPayload; id: string }): Promise<PaidAnswer> {
     return this.once(payment?.id, async () => {
-      const { market, operator, till } = this.opts
+      const { market, till } = this.opts
       const call = readCall(data)
       const [bidFor, hostId] = readBid(call)
       if (bidFor !== jobId) throw new RequestError(400, 'the signed bid is for another job')
@@ -84,7 +84,7 @@ export class Desk {
         if (why) throw new RequestError(409, why)
         const price = await till.price(missing)
         if (!payment) return { price, about: `Bids for job ${jobId}. The money is the deposit, and stays the host's own in the market.` }
-        const { receipt } = await till.take(payment.payload, price, async () => refusable(() => market.send(operator, calls.topUpPaid(hostId, missing))))
+        const { receipt } = await till.take(payment.payload, price, (spend) => refusable(() => spend(calls.topUpPaid(hostId, missing))))
         // From here on the money is the host's, whatever becomes of the bid.
         const { hash } = await this.sendSigned(call)
         return { body: { hash }, receipt }

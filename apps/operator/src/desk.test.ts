@@ -5,7 +5,7 @@ import { Keypair, nativeToScVal, type rpc } from '@stellar/stellar-sdk'
 import type { PaymentPayload, PaymentRequirements } from '@x402/core/types'
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from '@x402/core/http'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { calls, KeyCaller, sendSignedCall, type Terms } from '@market/core'
+import { calls, KeyCaller, sendSignedCall, type Call, type Terms } from '@market/core'
 import { FakeMarket } from '@market/core/testing'
 import { HostClient, MarketClient } from '@market/sdk'
 import { Desk } from './desk.ts'
@@ -19,12 +19,13 @@ const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')
 /** A till that takes any payment, and says what it did. */
 class FakeTill implements Pick<Till, 'price' | 'take'> {
   log: string[] = []
+  spend = (call: Call) => market.send(new KeyCaller(market.operator), call)
   async price(amount: bigint): Promise<PaymentRequirements> {
     return { scheme: 'exact', network: 'stellar:testnet', asset: 'token', amount: String(amount), payTo: 'market', maxTimeoutSeconds: 120, extra: {} }
   }
-  async take<T>(_p: PaymentPayload, price: PaymentRequirements, use: (paid: { payer: string; amount: bigint }) => Promise<T>) {
+  async take<T>(_p: PaymentPayload, price: PaymentRequirements, use: (spend: FakeTill['spend']) => Promise<T>) {
     this.log.push(`took ${price.amount}`)
-    const result = await use({ payer: 'payer', amount: BigInt(price.amount) }).catch((e: unknown) => {
+    const result = await use(this.spend).catch((e: unknown) => {
       this.log.push('gave it back')
       throw e
     })

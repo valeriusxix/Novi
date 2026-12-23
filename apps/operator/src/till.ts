@@ -1,9 +1,9 @@
 import type { PaymentPayload, PaymentRequirements, SettleResponse } from '@x402/core/types'
 import { createEd25519Signer } from '@x402/stellar'
 import { ExactStellarScheme } from '@x402/stellar/exact/facilitator'
-import { Address, Transaction } from '@stellar/stellar-sdk'
-import { calls, simulateCall, stroopsToXlm, TESTNET, txOutcome, type Caller, type KeyCaller, type MarketContract } from '@market/core'
-import type { Journal } from './journal.ts'
+import { Transaction } from '@stellar/stellar-sdk'
+import { calls, stroopsToXlm, TESTNET, txOutcome, TxUnknownError, type Call, type Caller, type KeyCaller, type MarketContract, type SentTx, type TxRef } from '@market/core'
+import type { Journal, Taking } from './journal.ts'
 import { errText, RequestError, type Log } from './util.ts'
 
 export const X402_NETWORK = 'stellar:testnet' as const
@@ -32,7 +32,9 @@ export interface TillOptions {
 export class Till {
   private readonly scheme: ExactStellarScheme
   /** Told about a payment's transaction after it is signed and before it is sent. */
-  private onSigned?: (tx: { hash: string; maxTime: number }) => void
+  private onSigned?: (tx: TxRef) => void
+  /** Payments that a request is dealing with right now. */
+  private readonly inHand = new Set<string>()
   private readonly log: Log
 
   constructor(private readonly opts: TillOptions) {
@@ -57,83 +59,94 @@ export class Till {
     return { scheme: 'exact', network: X402_NETWORK, asset: token, amount: String(amount), payTo: market.id, maxTimeoutSeconds: PAY_WITHIN, extra: { ...this.scheme.getExtra(X402_NETWORK) } }
   }
 
-  /** Take a payment and put it to use. If that does not work out, the payer gets it back. */
-  async take<T>(payment: PaymentPayload, price: PaymentRequirements, use: (paid: { payer: string; amount: bigint }) => Promise<T>): Promise<{ result: T; receipt: SettleResponse }> {
-    const receipt = await this.collect(payment, price)
-    const { transaction, payer } = receipt
-    if (!payer) throw new Error('a payment came without its payer')
-    const amount = BigInt(price.amount)
+  /**
+   * Take a payment and put it to use, with the one call that `use` makes
+   * through `spend`. If that does not work out, the payer gets it back.
+   */
+  async take<T>(payment: PaymentPayload, price: PaymentRequirements, use: (spend: (call: Call) => Promise<SentTx>) => Promise<T>): Promise<{ result: T; receipt: SettleResponse }> {
+    const { receipt, taking } = await this.collect(payment, price)
     try {
-      const result = await use({ payer, amount })
-      this.opts.journal.done(transaction)
+      const result = await use((call) => this.spend(taking, call))
+      this.opts.journal.done(taking.tx.hash)
       return { result, receipt }
     } catch (e) {
       const why = e instanceof RequestError ? e.message : 'something went wrong on our side'
-      this.log(`payment ${transaction} could not be used: ${errText(e)}`)
-      const back = await this.giveBack(payer, amount, transaction).then(
+      this.log(`payment ${taking.tx.hash} could not be used: ${errText(e)}`)
+      // It may have been used all the same. `recover` finds out later.
+      if (e instanceof TxUnknownError) throw new RequestError(500, 'the network does not say yet whether this worked. If it did not, your payment will be sent back.')
+      const back = await this.giveBack(taking).then(
         (hash) => `Your payment was sent back (${hash}).`,
         (e2) => {
-          this.log(`payment ${transaction} could not be sent back: ${errText(e2)}`)
+          this.log(`payment ${taking.tx.hash} could not be sent back yet: ${errText(e2)}`)
           return 'Your payment will be sent back.'
         },
       )
       throw new RequestError(e instanceof RequestError ? e.status : 500, `${why}. ${back}`)
+    } finally {
+      this.inHand.delete(taking.tx.hash)
     }
   }
 
   /** Check a payment and send it on. */
-  private collect(payment: PaymentPayload, price: PaymentRequirements): Promise<SettleResponse> {
+  private collect(payment: PaymentPayload, price: PaymentRequirements): Promise<{ receipt: SettleResponse; taking: Taking }> {
     const { sponsor, journal, market } = this.opts
     // The library takes the account's next sequence number itself, so nothing else may do that meanwhile.
     return sponsor.inTurn(async () => {
-      let sent: { hash: string; maxTime: number } | undefined
-      const { payer } = await this.scheme.verify(payment, price)
+      const { isValid, payer, invalidMessage, invalidReason } = await this.scheme.verify(payment, price)
+      if (!isValid || !payer) throw new RequestError(402, `the payment was not accepted: ${invalidMessage ?? invalidReason ?? 'it does not say who pays'}`)
+      let taking: Taking | undefined
       this.onSigned = (tx) => {
-        sent = tx
-        if (payer) journal.add({ payer, amount: price.amount, tx })
+        taking = { payer, amount: price.amount, tx }
+        this.inHand.add(tx.hash)
+        journal.add(taking)
       }
       try {
         const receipt = await this.scheme.settle(payment, price)
-        if (receipt.success) return receipt
+        if (receipt.success && taking) return { receipt, taking }
         // The library stops waiting at some point. The payment may have arrived all the same.
-        const outcome = sent && (await txOutcome(market.server, sent))
-        if (sent && outcome === 'success') return { ...receipt, success: true, transaction: sent.hash, errorReason: undefined }
-        if (sent && (outcome === 'failed' || outcome === 'expired')) journal.done(sent.hash)
+        const outcome = taking && (await txOutcome(market.server, taking.tx))
+        if (taking && outcome === 'success') return { receipt: { ...receipt, success: true, transaction: taking.tx.hash, errorReason: undefined }, taking }
         throw new RequestError(402, `the payment was not accepted: ${receipt.errorMessage ?? receipt.errorReason ?? 'unknown reason'}`)
+      } catch (e) {
+        if (taking) this.inHand.delete(taking.tx.hash)
+        throw e
       } finally {
         this.onSigned = undefined
       }
     })
   }
 
-  private async giveBack(payer: string, amount: bigint, tx: string): Promise<string> {
+  /** Make a call with a payment's money, and note its transaction before it is sent. */
+  private spend({ tx }: Taking, call: Call): Promise<SentTx> {
     const { market, operator, journal } = this.opts
-    const { hash } = await market.send(operator, calls.refundPaid(payer, amount))
-    journal.done(tx)
+    return market.send(operator, call, (use) => journal.using(tx.hash, use))
+  }
+
+  private async giveBack(taking: Taking): Promise<string> {
+    const { hash } = await this.spend(taking, calls.refundPaid(taking.payer, BigInt(taking.amount)))
+    this.opts.journal.done(taking.tx.hash)
     return hash
   }
 
   /**
-   * Send back what was paid for something that was never done, because the
-   * program stopped in between. To be called before any new payment is taken.
+   * Look after payments that were left halfway, by a crash or by a network
+   * that did not answer: whatever arrived and was not used is sent back.
    */
   async recover(): Promise<void> {
     const { market, journal } = this.opts
-    for (const { payer, amount, tx } of [...journal.all]) {
-      let outcome = await txOutcome(market.server, tx)
-      for (; outcome === 'pending'; outcome = await txOutcome(market.server, tx)) await new Promise((r) => setTimeout(r, 2000))
-      if (outcome === 'success' && (await this.unclaimed()) >= BigInt(amount)) {
-        await this.giveBack(payer, BigInt(amount), tx.hash)
-        this.log(`sent ${stroopsToXlm(BigInt(amount))} XLM back that was paid for something not done (${tx.hash})`)
-      } else journal.done(tx.hash)
+    for (const taking of journal.all.filter((t) => !this.inHand.has(t.tx.hash))) {
+      const { tx, use } = taking
+      const [paid, used] = [await txOutcome(market.server, tx), use ? await txOutcome(market.server, use) : 'never']
+      if (paid === 'failed' || paid === 'expired' || used === 'success') journal.done(tx.hash)
+      else if (paid === 'success' && (used === 'never' || used === 'failed' || used === 'expired')) {
+        const hash = await this.giveBack(taking)
+        this.log(`payment ${tx.hash} of ${stroopsToXlm(BigInt(taking.amount))} XLM was not used, and is sent back (${hash})`)
+      } // Otherwise the network does not know yet, or no longer. Never guess about money.
     }
   }
 
-  /** Money in the market that it has not been told the purpose of. */
-  private async unclaimed(): Promise<bigint> {
-    const { market } = this.opts
-    const { token } = await market.config()
-    const balance = await simulateCall(market.server, this.opts.sponsor.address, token, 'balance', [new Address(market.id).toScVal()])
-    return BigInt(String(balance)) - (await market.held()).held
+  /** Do that now and then. */
+  start(everyMs = 60_000): void {
+    setInterval(() => void this.recover().catch((e) => this.log(`could not look after earlier payments: ${errText(e)}`)), everyMs).unref()
   }
 }

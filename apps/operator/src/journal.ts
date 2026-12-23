@@ -7,13 +7,16 @@ export interface Taking {
   payer: string
   /** Stroops */
   amount: string
+  /** The payment itself. */
   tx: TxRef
+  /** The latest transaction that uses the money, or sends it back. */
+  use?: TxRef
 }
 
 /**
- * Payments that have been sent to the market and not been put to use there
- * yet. Kept in a file, if there is a place for one, so that a crash between
- * the two steps cannot leave somebody's money lying in the contract.
+ * Payments that have been sent to the market, and are not known to have been
+ * put to use there. Kept in a file, if there is a place for one, so that a
+ * crash between the two steps cannot leave somebody's money lying in the contract.
  */
 export class Journal {
   private takings: Taking[]
@@ -28,6 +31,11 @@ export class Journal {
 
   add(t: Taking): void {
     this.write([...this.takings, t])
+  }
+
+  /** The payment `tx` is about to be used by the transaction `use`. */
+  using(tx: string, use: TxRef): void {
+    this.write(this.takings.map((t) => (t.tx.hash === tx ? { ...t, use } : t)))
   }
 
   done(tx: string): void {

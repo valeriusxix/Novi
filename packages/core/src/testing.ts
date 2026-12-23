@@ -2,7 +2,7 @@ import { Keypair, scValToNative, StrKey } from '@stellar/stellar-sdk'
 import { LocalBeacon, roundAt } from './beacon.ts'
 import { jobTag, JOB_STATES, PAPERS, readHost, readJob, type Call, type Job, type JobState, type MarketConfig, type MarketContract, type MarketHost, type Paper } from './market.ts'
 import { CLIENT, sealKeyFrom } from './seal.ts'
-import type { Caller, SentTx } from './soroban.ts'
+import type { Caller, SentTx, TxRef } from './soroban.ts'
 
 /**
  * A market in memory, for tests of the programs around the contract. It keeps
@@ -85,8 +85,9 @@ export class FakeMarket {
     this.boxes.set(`${id}/${who}`, box)
   }
 
-  async send(from: Caller, { fn, args: vals }: Call): Promise<SentTx> {
+  async send(from: Caller, { fn, args: vals }: Call, onSigned?: (tx: TxRef) => void): Promise<SentTx> {
     const args = vals.map((v) => scValToNative(v) as unknown)
+    onSigned?.({ hash: `tx${this.sent.length + 1}`, maxTime: Math.floor(Date.now() / 1000) + 60 })
     if (this.failNext) {
       const e = this.failNext
       this.failNext = undefined

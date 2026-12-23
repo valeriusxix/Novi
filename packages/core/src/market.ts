@@ -3,7 +3,7 @@ import { Address, hash, nativeToScVal, rpc, xdr } from '@stellar/stellar-sdk'
 import { TESTNET } from './network.ts'
 import type { Weights } from './score.ts'
 import { CLIENT, utf8, concat, type SealedOffer } from './seal.ts'
-import { simulateCall, type Caller, type SentTx } from './soroban.ts'
+import { simulateCall, type Caller, type SentTx, type TxRef } from './soroban.ts'
 
 /** The market contract (contracts/market), read and called from TypeScript. */
 
@@ -411,7 +411,7 @@ export class MarketContract {
   tag = (job: number) => jobTag(this.id, job)
 
   /** Send one of `calls`. */
-  send(from: Caller, { fn, args }: Call): Promise<SentTx> {
-    return from.call(this.server, this.id, fn, args)
+  send(from: Caller, { fn, args }: Call, onSigned?: (tx: TxRef) => void): Promise<SentTx> {
+    return from.call(this.server, this.id, fn, args, onSigned)
   }
 }

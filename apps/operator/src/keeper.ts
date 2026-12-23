@@ -122,6 +122,7 @@ export class Keeper {
         if (Date.now() / 1000 > terms.closesAt + AWARD_WITHIN) return { call: calls.cancel(id), why: 'it is too late to award it' }
         return this.award(job)
       case 'rematch':
+        if (Date.now() / 1000 > (job.dueAt ?? 0) + LEDGER_LAG) return { call: calls.cancel(id), why: 'it is too late to award it again' }
         return this.award(job)
       case 'working':
         return { call: calls.expire(id), why: `host ${job.winner?.hostId} missed its deadline and loses its deposit` }

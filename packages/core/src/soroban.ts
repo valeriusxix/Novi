@@ -316,7 +316,8 @@ export async function friendbot(publicKey: string): Promise<void> {
 export interface Caller {
   /** The account whose authorization the call carries. */
   readonly address: string
-  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[]): Promise<SentTx>
+  /** `onSigned`: see `SendOptions`. Only accounts that send their own transactions know it. */
+  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[], onSigned?: SendOptions['onSigned']): Promise<SentTx>
 }
 
 /** Sends its own transactions, one after the other, because each takes the account's next sequence number. */
@@ -328,8 +329,8 @@ export class KeyCaller implements Caller {
     this.address = key.publicKey()
   }
 
-  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[]): Promise<SentTx> {
-    return this.inTurn(() => invoke(server, this.key, contractId, fn, args))
+  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[], onSigned?: SendOptions['onSigned']): Promise<SentTx> {
+    return this.inTurn(() => invoke(server, this.key, contractId, fn, args, { onSigned }))
   }
 
   /** Do something else that uses this account's sequence number. */
