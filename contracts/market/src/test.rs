@@ -50,6 +50,7 @@ fn setup<'a>(hosts: u32) -> Setup<'a> {
         judge: judge.clone(),
         token: token.clone(),
         seal_key: BytesN::from_array(&env, &[5; 32]),
+        judge_key: BytesN::from_array(&env, &[6; 32]),
         fee_bps: 100,
         rating_unit: UNIT,
         beacon_genesis: GENESIS,
@@ -107,6 +108,11 @@ impl Setup<'_> {
         Bytes::from_array(&self.env, &[3; BOX_BYTES as usize])
     }
 
+    /// Something sealed for somebody.
+    fn note(&self, n: u8) -> Bytes {
+        Bytes::from_array(&self.env, &[n; 100])
+    }
+
     fn terms(&self) -> Terms {
         let mut t = Terms {
             kind: symbol_short!("primes"),
@@ -126,7 +132,7 @@ impl Setup<'_> {
     }
 
     fn post_as(&self, t: &Terms) -> u32 {
-        self.market.post(&self.client, t, &self.a_box())
+        self.market.post(&self.client, t, &self.a_box(), &self.note(1))
     }
 
     fn post(&self) -> u32 {
@@ -171,7 +177,7 @@ impl Setup<'_> {
     fn award(&self, job: u32, offers: &[Option<(u64, u32)>], unreadable: &[u32]) -> u32 {
         let a = self.by_the_rules(job, BUDGET, offers);
         let winner = if a.winner == SLOTS { NOBODY } else { a.winner };
-        self.market.award(&job, &winner, &a.offer.price, &a.offer.time, &BUDGET, &self.evidence(unreadable), &self.prove(&a));
+        self.market.award(&job, &winner, &a.offer.price, &a.offer.time, &BUDGET, &self.evidence(unreadable), &self.prove(&a), &self.note(2));
         winner
     }
 
@@ -197,7 +203,7 @@ impl Setup<'_> {
     /// The same with one bid, whose result is in.
     fn delivered(&self) -> u32 {
         let job = self.awarded(&[(5_000, 100)]);
-        self.market.deliver(&job, &self.hash(4));
+        self.market.deliver(&job, &self.note(3));
         job
     }
 
@@ -259,7 +265,7 @@ fn from_a_post_to_a_paid_host() {
     s.books_balance();
 
     s.pass(90);
-    s.market.deliver(&job, &s.hash(4));
+    s.market.deliver(&job, &s.note(3));
     assert_eq!([0, 1, 2].map(|id| s.market.host(&id).locked), [0, DEPOSIT, 0]);
     assert_eq!(s.gained(&s.client), -4_500);
     s.books_balance();
@@ -310,7 +316,7 @@ fn a_host_that_misses_its_time_loses_its_deposit_and_the_next_one_takes_over() {
     s.pass(100);
     refused!(s.market.try_expire(&job), TooEarly);
     s.pass(1);
-    refused!(s.market.try_deliver(&job, &s.hash(4)), TooLate);
+    refused!(s.market.try_deliver(&job, &s.note(3)), TooLate);
     s.market.expire(&job);
     let h = s.market.host(&0);
     assert_eq!((h.missed, h.strikes, h.rating, h.locked, h.balance), (1, 1, 250, 0, 0));
@@ -322,11 +328,11 @@ fn a_host_that_misses_its_time_loses_its_deposit_and_the_next_one_takes_over() {
 
     // Only host 1 stood by. The first winner cannot win again, nor can host 2, who did not.
     let cheat = s.by_the_rules(job, BUDGET, &[Some(offers[0]), Some(offers[1]), None]);
-    refused!(s.market.try_award(&job, &0, &4_000, &100, &BUDGET, &s.evidence(&[]), &s.prove(&cheat)), ProofFailed);
+    refused!(s.market.try_award(&job, &0, &4_000, &100, &BUDGET, &s.evidence(&[]), &s.prove(&cheat), &s.note(2)), ProofFailed);
     assert_eq!(s.award(job, &[None, Some(offers[1]), None], &[]), 1);
     let j = s.market.job(&job);
     assert_eq!((j.state, j.price, j.due_at, j.escrow), (State::Working, 6_000, START + 161 + 200, 6_000));
-    s.market.deliver(&job, &s.hash(4));
+    s.market.deliver(&job, &s.note(3));
     s.market.approve(&job, &4);
     assert_eq!([0, 1, 2].map(|id| s.host_gained(id)), [-DEPOSIT, 5_940, 0]);
     assert_eq!(s.gained(&s.client), -6_000 + DEPOSIT / 2);
@@ -399,9 +405,9 @@ fn whoever_is_wrong_in_a_dispute_loses_a_deposit() {
     for host_is_right in [true, false] {
         let s = setup(1);
         let job = s.delivered();
-        s.market.reject(&job, &s.hash(5));
+        s.market.reject(&job, &s.note(4));
         assert_eq!(s.gained(&s.client), -5_000 - DEPOSIT);
-        assert_eq!(s.market.job(&job).reason, Some(s.hash(5)));
+        assert_eq!(s.market.paper(&job, &Paper::Complaint), Some(s.note(4)));
         s.books_balance();
         refused!(s.market.try_settle(&job), WrongState);
         s.market.judge(&job, &host_is_right);
@@ -424,14 +430,14 @@ fn whoever_is_wrong_in_a_dispute_loses_a_deposit() {
 fn a_dispute_can_be_dropped_and_ends_without_a_judge_too() {
     let s = setup(1);
     let job = s.delivered();
-    s.market.reject(&job, &s.hash(5));
+    s.market.reject(&job, &s.note(4));
     s.market.approve(&job, &4);
     assert_eq!((s.host_gained(0), s.gained(&s.client)), (4_950, -5_000));
     s.books_balance();
 
     let s = setup(1);
     let job = s.delivered();
-    s.market.reject(&job, &s.hash(5));
+    s.market.reject(&job, &s.note(4));
     s.pass(JUDGE_WITHIN);
     refused!(s.market.try_split(&job), TooEarly);
     s.pass(1);
@@ -446,7 +452,7 @@ fn a_client_cannot_reject_after_its_time() {
     let s = setup(1);
     let job = s.delivered();
     s.pass(601);
-    refused!(s.market.try_reject(&job, &s.hash(5)), TooLate);
+    refused!(s.market.try_reject(&job, &s.note(4)), TooLate);
     // It can still be nice about it, until somebody settles the job.
     s.market.approve(&job, &5);
 }
@@ -520,7 +526,7 @@ fn the_operator_cannot_award_against_the_bids() {
     s.bid(job, 1, 4_000, 100, true);
     let right = s.by_the_rules(job, BUDGET, &offers);
     let proof = s.prove(&right);
-    let award = |winner: u32, price: u64, time: u32, budget: u64, out: &[u32], proof: &BytesN<256>| s.market.try_award(&job, &winner, &price, &time, &budget, &s.evidence(out), proof);
+    let award = |winner: u32, price: u64, time: u32, budget: u64, out: &[u32], proof: &BytesN<256>| s.market.try_award(&job, &winner, &price, &time, &budget, &s.evidence(out), proof, &s.note(2));
     refused!(award(1, 4_000, 100, BUDGET, &[], &proof), BiddingOpen);
     s.pass(60);
     // A good proof, for another outcome than the one it is about.
@@ -539,7 +545,7 @@ fn the_operator_cannot_award_against_the_bids() {
     s.bid(other, 0, 5_000, 100, true);
     s.bid(other, 1, 4_000, 100, true);
     s.pass(60);
-    refused!(s.market.try_award(&other, &1, &4_000, &100, &BUDGET, &s.evidence(&[]), &proof), ProofFailed);
+    refused!(s.market.try_award(&other, &1, &4_000, &100, &BUDGET, &s.evidence(&[]), &proof, &s.note(2)), ProofFailed);
     award(1, 4_000, 100, BUDGET, &[], &proof).unwrap().unwrap();
     refused!(award(1, 4_000, 100, BUDGET, &[], &proof), WrongState);
     // A bid left out, with evidence. It gets its deposit back.
@@ -561,11 +567,11 @@ fn the_losing_bids_are_nowhere_on_chain() {
 fn money_that_was_sent_in_is_claimed_once() {
     let s = setup(1);
     let t = s.terms();
-    refused!(s.market.try_post_paid(&s.client, &t, &s.a_box()), NotPaidIn);
+    refused!(s.market.try_post_paid(&s.client, &t, &s.a_box(), &s.note(1)), NotPaidIn);
     // As an x402 payment does: a plain transfer to the market.
     s.token.transfer(&s.client, &s.market.address, &(LOCK + DEPOSIT));
-    let job = s.market.post_paid(&s.client, &t, &s.a_box());
-    refused!(s.market.try_post_paid(&s.client, &t, &s.a_box()), NotPaidIn);
+    let job = s.market.post_paid(&s.client, &t, &s.a_box(), &s.note(1));
+    refused!(s.market.try_post_paid(&s.client, &t, &s.a_box(), &s.note(1)), NotPaidIn);
     refused!(s.market.try_top_up_paid(&0, &(DEPOSIT + 1)), NotPaidIn);
     s.market.top_up_paid(&0, &DEPOSIT);
     s.books_balance();
@@ -573,7 +579,7 @@ fn money_that_was_sent_in_is_claimed_once() {
     assert_eq!(s.gained(&s.accounts[0]), 0);
     s.pass(60);
     s.award(job, &[Some((5_000, 100))], &[]);
-    s.market.deliver(&job, &s.hash(4));
+    s.market.deliver(&job, &s.note(3));
     s.market.approve(&job, &5);
     assert_eq!(s.gained(&s.client), -5_000 - DEPOSIT);
     s.books_balance();
@@ -587,7 +593,7 @@ fn terms_have_limits() {
     let refused_with = |change: &dyn Fn(&mut Terms)| {
         let mut t = s.terms();
         change(&mut t);
-        s.market.try_post(&s.client, &t, &s.a_box()).err().unwrap().unwrap()
+        s.market.try_post(&s.client, &t, &s.a_box(), &s.note(1)).err().unwrap().unwrap()
     };
     let invalid = soroban_sdk::Error::from_contract_error(Error::InvalidTerms as u32);
     let amount = soroban_sdk::Error::from_contract_error(Error::InvalidAmount as u32);
@@ -602,7 +608,7 @@ fn terms_have_limits() {
     assert_eq!(refused_with(&|t| t.budget = s.hash(0xff)), invalid);
     assert_eq!(refused_with(&|t| t.lock = 9), amount);
     assert_eq!(refused_with(&|t| t.lock = -10), amount);
-    refused!(s.market.try_post(&s.client, &s.terms(), &Bytes::from_array(&s.env, &[0; 3])), InvalidTerms);
+    refused!(s.market.try_post(&s.client, &s.terms(), &Bytes::from_array(&s.env, &[0; 3]), &s.note(1)), InvalidTerms);
     let mut day = s.terms();
     day.window = 86_400;
     s.post_as(&day);
@@ -664,6 +670,23 @@ fn hosts_register_once_and_can_be_found() {
 }
 
 #[test]
+fn papers_are_passed_on_and_not_too_long() {
+    let s = setup(1);
+    let long = Bytes::from_array(&s.env, &[0; MAX_PAPER as usize + 1]);
+    refused!(s.market.try_post(&s.client, &s.terms(), &s.a_box(), &long), TooLong);
+    let job = s.awarded(&[(5_000, 100)]);
+    refused!(s.market.try_deliver(&job, &long), TooLong);
+    s.market.deliver(&job, &s.note(3));
+    assert_eq!(s.market.job(&job).result, Some(s.env.crypto().sha256(&s.note(3)).to_bytes()));
+    refused!(s.market.try_reject(&job, &long), TooLong);
+    s.market.reject(&job, &s.note(4));
+    for (which, n) in [(Paper::Job, 1), (Paper::Handover, 2), (Paper::Result, 3), (Paper::Complaint, 4)] {
+        assert_eq!(s.market.paper(&job, &which), Some(s.note(n)));
+    }
+    assert_eq!(s.market.paper(&99, &Paper::Job), None);
+}
+
+#[test]
 fn recent_jobs_come_newest_first() {
     let s = setup(0);
     for _ in 0..23 {
@@ -683,27 +706,27 @@ fn calls_need_their_partys_authorization() {
     let s = setup(1);
     let (open, working, delivered) = (s.post(), s.awarded(&[(5_000, 500)]), s.delivered());
     let disputed = s.delivered();
-    s.market.reject(&disputed, &s.hash(5));
+    s.market.reject(&disputed, &s.note(4));
     s.env.set_auths(&[]);
     let m = &s.market;
     let paid_in = s.gained(&s.market.address);
-    assert!(m.try_post(&s.client, &s.terms(), &s.a_box()).is_err());
-    assert!(m.try_post_paid(&s.client, &s.terms(), &s.a_box()).is_err());
+    assert!(m.try_post(&s.client, &s.terms(), &s.a_box(), &s.note(1)).is_err());
+    assert!(m.try_post_paid(&s.client, &s.terms(), &s.a_box(), &s.note(1)).is_err());
     assert!(m.try_bid(&open, &0, &s.hash(1), &s.a_box(), &true).is_err());
     assert!(m.try_top_up(&s.client, &0, &1).is_err());
     assert!(m.try_top_up_paid(&0, &1).is_err());
     assert!(m.try_withdraw(&0, &1).is_err());
-    assert!(m.try_deliver(&working, &s.hash(4)).is_err());
+    assert!(m.try_deliver(&working, &s.note(3)).is_err());
     assert!(m.try_hand_back(&working).is_err());
     assert!(m.try_approve(&delivered, &5).is_err());
-    assert!(m.try_reject(&delivered, &s.hash(5)).is_err());
+    assert!(m.try_reject(&delivered, &s.note(4)).is_err());
     assert!(m.try_judge(&disputed, &true).is_err());
     assert!(m.try_set_verified(&0, &true).is_err());
-    assert!(m.try_set_people(&s.client, &s.hash(1), &s.client).is_err());
+    assert!(m.try_set_people(&s.client, &s.hash(1), &s.client, &s.hash(1)).is_err());
     assert!(m.try_register(&s.client, &s.hash(8), &s.text(""), &s.text("")).is_err());
     let none = s.by_the_rules(open, BUDGET, &[]);
     s.pass(61);
-    assert!(m.try_award(&open, &NOBODY, &0, &0, &BUDGET, &s.evidence(&[]), &s.prove(&none)).is_err());
+    assert!(m.try_award(&open, &NOBODY, &0, &0, &BUDGET, &s.evidence(&[]), &s.prove(&none), &s.note(2)).is_err());
     assert_eq!(s.gained(&s.market.address), paid_in);
 }
 
@@ -728,8 +751,8 @@ fn money_that_is_refused_is_kept_for_its_owner() {
 fn the_admin_can_replace_the_operator_and_the_judge() {
     let s = setup(1);
     let [operator, judge] = core::array::from_fn(|_| Address::generate(&s.env));
-    s.market.set_people(&operator, &s.hash(3), &judge);
+    s.market.set_people(&operator, &s.hash(3), &judge, &s.hash(4));
     let c = s.market.config();
-    assert_eq!((c.operator, c.seal_key, c.judge), (operator, s.hash(3), judge));
+    assert_eq!((c.operator, c.seal_key, c.judge, c.judge_key), (operator, s.hash(3), judge, s.hash(4)));
     assert_ne!(s.operator, s.judge);
 }

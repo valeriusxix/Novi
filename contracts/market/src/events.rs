@@ -77,7 +77,6 @@ pub struct ResultRejected {
     #[topic]
     pub job: u32,
     pub host_id: u32,
-    pub reason: BytesN<32>,
 }
 
 /// The job is over. `stars` is 0 if the client gave none.

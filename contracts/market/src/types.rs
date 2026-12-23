@@ -31,6 +31,7 @@ pub enum Error {
     TooEarly = 34,
     TooLate = 35,
     InvalidStars = 36,
+    TooLong = 37,
 }
 
 /// What the market is set up with.
@@ -45,8 +46,10 @@ pub struct Config {
     pub judge: Address,
     /// Everything is paid in this token.
     pub token: Address,
-    /// The operator's key (ristretto255) that bids and budgets are sealed for.
+    /// The operator's key (ristretto255) that jobs, budgets and bids are sealed for.
     pub seal_key: BytesN<32>,
+    /// The judge's key, for what a client says when it rejects a result.
+    pub judge_key: BytesN<32>,
     /// Taken from every payment to a host, in hundredths of a percent, and
     /// never paid to anyone. It is what a made-up job costs somebody who wants
     /// to buy a rating with jobs for themselves.
@@ -205,10 +208,25 @@ pub struct Job {
     /// When the next step has to be taken: the result (working), the client's
     /// answer (delivered), the judge's (disputed) or the new award (rematch).
     pub due_at: u64,
-    /// Hash of the sealed result.
+    /// SHA-256 of the sealed result.
     pub result: Option<BytesN<32>>,
-    /// Hash of why the client rejected it.
-    pub reason: Option<BytesN<32>>,
+}
+
+/// What the parties of a job hand each other, each sealed for whoever is to
+/// read it. It is kept here for as long as the job can need it, so nobody has to
+/// trust a server to pass it on.
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Paper {
+    /// The full job, from the client to the operator.
+    Job = 0,
+    /// The same, from the operator to the winner.
+    Handover = 1,
+    /// The result, from the winner to the client.
+    Result = 2,
+    /// Why the client rejected it, for the judge.
+    Complaint = 3,
 }
 
 /// What makes a job's tag, which its bids are bound to.
@@ -250,6 +268,7 @@ pub enum DataKey {
     Job(u32),
     /// A host's sealed bid for a job, or the client's budget (`NOBODY`).
     Sealed(u32, u32),
+    Paper(u32, Paper),
     /// Money that could not be sent to this address. `collect` tries again.
     Credit(Address),
 }

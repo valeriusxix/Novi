@@ -56,6 +56,8 @@ pub const NOBODY: u32 = u32::MAX;
 /// Bytes in a sealed box (see packages/core/src/seal.ts).
 pub const BOX_BYTES: u32 = 251;
 pub const MAX_SUMMARY: u32 = 500;
+/// The most one party can hand another through the market. What does not fit can go behind a link in it.
+pub const MAX_PAPER: u32 = 8_192;
 pub const MAX_LABEL: u32 = 64;
 
 /// Seconds bidding may stay open: up to a day, and short enough at the other end for agents in a hurry.
@@ -98,16 +100,17 @@ impl Market {
         env.storage().instance().get(&DataKey::Config).unwrap()
     }
 
-    /// Replace the operator, its seal key and the judge. Auth: admin.
+    /// Replace the operator and the judge, with their keys. Auth: admin.
     ///
     /// A new operator cannot open what was sealed for the old one, so do this
     /// when no job is taking bids. A job it cannot award can be called off.
-    pub fn set_people(env: &Env, operator: Address, seal_key: BytesN<32>, judge: Address) {
+    pub fn set_people(env: &Env, operator: Address, seal_key: BytesN<32>, judge: Address, judge_key: BytesN<32>) {
         let mut config = Self::config(env);
         config.admin.require_auth();
         config.operator = operator;
         config.seal_key = seal_key;
         config.judge = judge;
+        config.judge_key = judge_key;
         env.storage().instance().set(&DataKey::Config, &config);
     }
 
@@ -213,21 +216,22 @@ impl Market {
 
     // ── Asking and bidding ───────────────────────────────────────────────────
 
-    /// Put up a job, and its money. Returns its id. Auth: client.
-    pub fn post(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes) -> u32 {
+    /// Put up a job, and its money. The budget and the full job are sealed for
+    /// the operator, the budget also until bidding ends. Returns the job's id. Auth: client.
+    pub fn post(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes, sealed_job: Bytes) -> u32 {
         client.require_auth();
         take_in(env, &client, terms.lock);
-        Self::open(env, client, terms, sealed_budget)
+        Self::open(env, client, terms, sealed_budget, sealed_job)
     }
 
     /// The same with money that was already sent here for it. Auth: operator.
-    pub fn post_paid(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes) -> u32 {
+    pub fn post_paid(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes, sealed_job: Bytes) -> u32 {
         Self::config(env).operator.require_auth();
         claim_paid_in(env, terms.lock);
-        Self::open(env, client, terms, sealed_budget)
+        Self::open(env, client, terms, sealed_budget, sealed_job)
     }
 
-    fn open(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes) -> u32 {
+    fn open(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes, sealed_job: Bytes) -> u32 {
         let w = &terms.weights;
         let weights_add_up = w.price <= 100 && w.rating <= 100 && w.time <= 100 && w.price + w.rating + w.time == 100;
         let times_fit = WINDOW.contains(&terms.window) && WORK.contains(&terms.max_time) && WORK.contains(&terms.review_time);
@@ -273,10 +277,10 @@ impl Market {
             started_at: 0,
             due_at: 0,
             result: None,
-            reason: None,
         };
         save_job(env, &job);
-        keep_sealed(env, &job, NOBODY, &sealed_budget);
+        keep(env, &job, &DataKey::Sealed(id, NOBODY), &sealed_budget);
+        keep_paper(env, &job, Paper::Job, &sealed_job);
         id
     }
 
@@ -315,7 +319,7 @@ impl Market {
         }
         j.bids += 1;
         save_job(env, &j);
-        keep_sealed(env, &j, host_id, &sealed);
+        keep(env, &j, &DataKey::Sealed(job, host_id), &sealed);
         BidSealed { job, host_id, slot }.publish(env);
     }
 
@@ -326,9 +330,10 @@ impl Market {
     /// `winner` is a place among the bids, or `NOBODY` if none is within the
     /// client's limits. The bids that take part are all that could be opened
     /// the first time, and those that stand by after that. `proof` shows that
-    /// the outcome, and `budget`, follow from what was sealed.
+    /// the outcome, and `budget`, follow from what was sealed. `handover` is the
+    /// full job, sealed for the winner, who can check it against `terms.details`.
     #[allow(clippy::too_many_arguments)]
-    pub fn award(env: &Env, job: u32, winner: u32, price: u64, time: u32, budget: u64, unreadable: Vec<Unreadable>, proof: BytesN<256>) {
+    pub fn award(env: &Env, job: u32, winner: u32, price: u64, time: u32, budget: u64, unreadable: Vec<Unreadable>, proof: BytesN<256>, handover: Bytes) {
         Self::config(env).operator.require_auth();
         let mut j = Self::job(env, job);
         let now = env.ledger().timestamp();
@@ -368,6 +373,7 @@ impl Market {
         j.started_at = now;
         j.due_at = now + time as u64;
         save_job(env, &j);
+        keep_paper(env, &j, Paper::Handover, &handover);
         JobAwarded { job, host_id, price, budget, due_at: j.due_at }.publish(env);
     }
 
@@ -400,8 +406,8 @@ impl Market {
 
     // ── The work ─────────────────────────────────────────────────────────────
 
-    /// Hand in the result, as the hash of what was sealed for the client. Auth: the winner's account.
-    pub fn deliver(env: &Env, job: u32, result: BytesN<32>) {
+    /// Hand in the result, sealed for the client. Auth: the winner's account.
+    pub fn deliver(env: &Env, job: u32, sealed_result: Bytes) {
         let mut j = Self::job(env, job);
         let now = env.ledger().timestamp();
         assert_with_error!(env, j.state == State::Working, Error::WrongState);
@@ -415,8 +421,10 @@ impl Market {
         j.standby = 0;
         j.state = State::Delivered;
         j.due_at = now + j.terms.review_time as u64;
+        let result = env.crypto().sha256(&sealed_result).to_bytes();
         j.result = Some(result.clone());
         save_job(env, &j);
+        keep_paper(env, &j, Paper::Result, &sealed_result);
         ResultDelivered { job, host_id: host.id, result }.publish(env);
     }
 
@@ -490,9 +498,9 @@ impl Market {
     }
 
     /// The client is not content. It puts up a deposit as large as the host's,
-    /// and the judge decides who loses theirs. `reason` is the hash of what it
-    /// tells the judge. Auth: client.
-    pub fn reject(env: &Env, job: u32, reason: BytesN<32>) {
+    /// and the judge decides who loses theirs. `sealed_complaint` is for the
+    /// judge: why, and what it takes to read the job and the result. Auth: client.
+    pub fn reject(env: &Env, job: u32, sealed_complaint: Bytes) {
         let mut j = Self::job(env, job);
         j.client.require_auth();
         let now = env.ledger().timestamp();
@@ -501,9 +509,9 @@ impl Market {
         take_in(env, &j.client, j.deposit);
         j.state = State::Disputed;
         j.due_at = now + JUDGE_WITHIN;
-        j.reason = Some(reason.clone());
         save_job(env, &j);
-        ResultRejected { job, host_id: j.hosts.get_unchecked(j.winner), reason }.publish(env);
+        keep_paper(env, &j, Paper::Complaint, &sealed_complaint);
+        ResultRejected { job, host_id: j.hosts.get_unchecked(j.winner) }.publish(env);
     }
 
     /// Decide a dispute. Whoever was wrong loses a deposit, half to the other and half to nobody. Auth: judge.
@@ -575,6 +583,11 @@ impl Market {
     /// A host's sealed bid, or the client's sealed budget (`NOBODY`), while it is kept.
     pub fn sealed(env: &Env, job: u32, host_id: u32) -> Option<Bytes> {
         env.storage().temporary().get(&DataKey::Sealed(job, host_id))
+    }
+
+    /// What one party of a job handed another, while it is kept.
+    pub fn paper(env: &Env, job: u32, which: Paper) -> Option<Bytes> {
+        env.storage().temporary().get(&DataKey::Paper(job, which))
     }
 
     /// The number that ties a bid to one job, in this contract, on this network.
@@ -749,13 +762,18 @@ fn save_job(env: &Env, job: &Job) {
     env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
-/// Keep a sealed box until its job cannot be awarded any more, and a day longer.
-fn keep_sealed(env: &Env, job: &Job, host_id: u32, sealed: &Bytes) {
-    let seconds = job.terms.window as u64 + job.terms.max_time as u64 + DAY;
+/// Keep something for as long as its job can need it: until the judge would have decided, and a day longer.
+fn keep(env: &Env, job: &Job, key: &DataKey, bytes: &Bytes) {
+    let t = &job.terms;
+    let seconds = t.window as u64 + t.max_time as u64 + t.review_time as u64 + JUDGE_WITHIN + DAY;
     let ledgers = ((seconds / 5) as u32).min(env.storage().max_ttl());
-    let key = DataKey::Sealed(job.id, host_id);
-    env.storage().temporary().set(&key, sealed);
-    env.storage().temporary().extend_ttl(&key, ledgers, ledgers);
+    env.storage().temporary().set(key, bytes);
+    env.storage().temporary().extend_ttl(key, ledgers, ledgers);
+}
+
+fn keep_paper(env: &Env, job: &Job, which: Paper, bytes: &Bytes) {
+    assert_with_error!(env, bytes.len() <= MAX_PAPER, Error::TooLong);
+    keep(env, job, &DataKey::Paper(job.id, which), bytes);
 }
 
 // ── The proof ────────────────────────────────────────────────────────────────
