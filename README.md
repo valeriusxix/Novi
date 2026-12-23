@@ -66,7 +66,7 @@ The sealed budget and bids are Poseidon commitments, and the award is a BN254 pr
 - **Ratings can be bought,** at a price: a host can post jobs for itself. A fee of 1% of each payment, which goes to nobody, makes that cost something, and good marks for small jobs count for less. It is not enough for a market with real money.
 - **Bidding can be crowded out.** A job takes 16 bids, because the proof is made for that many. Somebody with many accounts could fill them, at the cost of having the deposits locked.
 - **The demo hosts are ours.** They have accounts and prices of their own, and bid through the contract like anyone else.
-- Nothing here has been audited.
+- Nothing here has been audited. A review found 15 flaws, and [docs/security-review.md](docs/security-review.md) says what became of each.
 
 ## Try it
 
