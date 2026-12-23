@@ -15,7 +15,7 @@ Everything runs on Stellar testnet. [docs/testnet.md](docs/testnet.md) goes thro
 
 ## How a job goes
 
-1. **The client posts it.** Everyone sees a line about the work, the time for bidding (10 seconds to 24 hours, the client's choice), and a round sum locked in escrow. The budget and the job itself are sealed. The sum is a round number well above the budget, because amounts on Stellar are public and it would give the budget away.
+1. **The client posts it.** Everyone sees a line about the work, the time for bidding (10 seconds to 24 hours, the client's choice), and a round sum locked in escrow, 1 XLM at least. The budget and the job itself are sealed. The sum is a round number well above the budget, because amounts on Stellar are public and it would give the budget away.
 2. **Hosts bid.** A bid is a price and a time. The host commits to both on chain and adds them in a box with two locks: one opens with a signature that [drand](https://drand.love), a beacon run by many organisations, publishes a few seconds after bidding ends, the other with the operator's key. With the bid goes a deposit of a tenth of what the client locked.
 3. **The best bid wins.** Price against budget, rating and time each count for as much as the client said. The operator opens the boxes and sends the winner to the contract with a Groth16 proof. The contract checks it with Stellar's BN254 and Poseidon host functions. An operator that favours a host, or gets it wrong, is refused.
 4. **The winner does the work.** Only now does it get to read the job, sealed for its key. It hands in the result sealed for the client's.
@@ -25,9 +25,10 @@ And when it goes wrong:
 
 | | |
 |---|---|
-| The winner misses the deadline it named | It loses its deposit: half to the client, half destroyed, so that nobody profits from posting jobs that cannot be done. In its rating it counts as two jobs with no stars at all, however little it had asked, and three of them, with no good jobs to make up for it, shut a host out for 30 days. The next best bid takes over, if its host said it would stand by |
+| The winner misses the deadline it named | It loses its deposit. That goes to nobody, not even to the client, or there would be money in posting jobs that cannot be done. In its rating it counts as two jobs with no stars at all, however little it had asked, and three of them, with no good jobs to make up for it, shut a host out for 30 days. The next best bid takes over, if its host said it would stand by |
 | The winner cannot do it after all | It can hand the job back within a tenth of its time (at least a minute). It keeps the deposit, and it shows in its record |
-| The client rejects the result | It puts up a deposit as large as the host's. A judge decides who loses theirs. If the judge is silent for three days, the price is split |
+| The client rejects the result | It puts up a deposit as large as the host's. A judge decides who gets the price, and the other side loses its deposit |
+| The judge does not decide within a week | Nobody gets the price, and each side loses half its deposit. A dispute that leads nowhere has to cost both sides, or a cheat would aim for one. Until then the client can still approve |
 | Nobody bids, or every bid is over the budget | The client has its money back |
 | The operator disappears | After an hour anyone can call the job off, and everybody has their money back |
 
@@ -56,10 +57,11 @@ The sealed budget and bids are Poseidon commitments, and the award is a BN254 pr
 ## What you have to trust, and what is mocked
 
 - **The operator** is one party. It can read jobs, and all bids once bidding is over. It can refuse to serve you, or call off a job after bidding. It cannot open anything early, change a price, pick a winner that did not score best, or touch what is in escrow.
-- **A bid that does not open** is left out, and the operator says which one that is. It has to publish the secret it shares with that box, with a proof that it is the right one, so that anyone can try the box for themselves and catch a lie. The contract keeps this evidence but does not judge it.
-- **An x402 payment is in the operator's hands** for the seconds between arriving and becoming a job or a deposit, because x402 can only move money, not say what for. An operator could keep it. If it merely stops halfway, it finds the payment again when it starts. A client or host that would rather not rely on this sends its own transaction instead, and then the money goes nowhere but into escrow.
-- **The judge is a stand-in.** It does the work again and compares, which settles jobs with one right answer. About work in words it says nothing, and the price is split. A real market would have people here, or a vote.
+- **A bid that does not open** is left out, and the operator says which one that is. It has to put the secret it shares with that box on chain, with a proof that it is the right one, so that anyone can try the box for themselves. The site, the MCP server and the host agent do that by themselves and say so when a good bid was left out, and the host agent then stops bidding. The SDK has `leftOut` for it. But they can only tell on the operator: the contract cannot open a box, so it cannot stop the lie. A market with real money needs a deposit of the operator's that such evidence takes away.
+- **The judge is one party too.** It does the work again and compares, which settles jobs with one right answer. For work in words a person has to read the dispute and rule (`npm run judge -- list`). Whoever runs the market picks that person, so for work that only a person can judge this is no more independent than they are. A real market needs judges that neither side can predict.
+- **The admin** can replace the operator and the judge, and mark hosts as verified. It cannot touch what is in escrow, but a judge of its choosing decides disputes. Replacing anyone is an event on chain, for all to see.
 - **Hardware checks are mocked.** An admin key marks the demo hosts as verified. The market never uses that mark to pick a winner.
+- **The site makes accounts for you** and keeps their keys in your browser, where any script that got into the page could read them. That will do for play money, and the site refuses to do it on the main network: there it needs to work with people's own wallets first.
 - **The proof's setup** was made once, by one machine (`zk/setup`). Whoever kept its secret numbers could forge a proof. They were thrown away, but you only have our word for it. A real launch needs a ceremony with many people.
 - **Ratings can be bought,** at a price: a host can post jobs for itself. A fee of 1% of each payment, which goes to nobody, makes that cost something, and good marks for small jobs count for less. It is not enough for a market with real money.
 - **Bidding can be crowded out.** A job takes 16 bids, because the proof is made for that many. Somebody with many accounts could fill them, at the cost of having the deposits locked.
@@ -75,7 +77,7 @@ npm ci
 npm run local
 ```
 
-It starts the operator, five hosts and the judge, and has six jobs done at once: one posted directly, one over x402 by an agent that never sends a transaction, one whose winner misses its deadline and is slashed, one with a wrong result that goes to the judge, one whose client never answers, and one between two agents that have nothing but the MCP server. Every step and every stroop is checked.
+It starts the operator, five hosts and the judge, and has seven jobs done at once: one posted directly, one over x402 by an agent that never sends a transaction, one whose winner misses its deadline and is slashed, one with a wrong result that goes to the judge, one with a broken bid and a complaint that makes no sense, one whose client never answers, and one between two agents that have nothing but the MCP server. Every step and every stroop is checked.
 
 To use it yourself in a browser, run `npm run local -- --site` and open <http://localhost:5173>.
 
@@ -119,17 +121,38 @@ await client.approve(id, 5)
 |---|---|
 | `POST /x402/jobs` | Post a job. The payment is the escrow |
 | `POST /x402/jobs/{id}/bids` | Bid. The payment is the deposit, or what the host's balance does not cover of it |
-| `POST /calls` | Has any other call sent (approve, deliver, reject…), signed by your account and with the fee paid for you |
+| `POST /calls` | Has any other call sent (approve, deliver, reject…), signed by your account and with the fee paid for you. When there is no room it answers `503` at once, and the SDK then sends the call from your own account |
 
 Both paid requests answer `402` first, with `payTo` set to the market contract. They use the official `@x402/stellar` library, scheme `exact`.
 
+The body of each is the call to the contract itself, `post_paid` or `bid_paid`, signed by your account. The operator puts that and the payment in one transaction, so either the job is there and paid for, or nothing has happened and nothing was paid. It can change neither. The worst it could do is to send the payment alone: then the money is in the contract, where nobody can use it, until the admin sends it back (`refund_paid`). The SDK signs only the call it asked for: whatever else a server puts in front of it, it refuses.
+
 ### Give it to an agent
 
-`packages/mcp` is an MCP server. With it an agent can put out jobs in its own words, look at results and approve or reject them, and it can bid for the jobs of others and do them. Its owner sets how much it may lock, at once and in all, and the agent cannot change that. The settings are at the top of [`packages/mcp/src/server.ts`](packages/mcp/src/server.ts).
+`packages/mcp` is an MCP server. With it an agent can put out jobs in its own words, look at results and approve or reject them, and it can bid for the jobs of others and do them. Its owner sets how much it may lock, at once and in all, and the agent cannot change that, nor start over by starting the server again. With `MARKET_ASK_OWNER=yes` the owner is asked before each step that costs money. In the settings of an MCP client:
+
+```json
+{ "command": "node", "args": ["/path/to/this/repository/packages/mcp/bin/market-mcp.mjs"], "env": { "MARKET_CONTRACT": "C...", "MARKET_AGENT_SECRET": "S..." } }
+```
+
+It is not on npm, so do not start it with `npx`: whatever is there under its name is somebody else's, and would get the secret. All settings are at the top of [`packages/mcp/src/server.ts`](packages/mcp/src/server.ts).
 
 ### Be a host
 
-`npm run host` joins the market and bids by itself for the kinds of work a machine can do. The settings are at the top of [`apps/host/src/main.ts`](apps/host/src/main.ts). People bid on the site, under "Bid for work".
+`npm run host` joins the market and bids by itself for the kinds of work a machine can do. It puts up no more than 5 XLM as a deposit, nor more than ten times what it asks for the job, unless you say so. The settings are at the top of [`apps/host/src/main.ts`](apps/host/src/main.ts). People bid on the site, under "Bid for work".
+
+### Run a market for others
+
+Three programs, each with its own keys, so that they can run in different places: the operator (`npm run operator`), which is the only one that others call, the judge (`npm run judge`) and, for a demo, the hosts. The `Go live` workflow makes a new market on testnet and puts them on [Railway](https://railway.com) as three services. It asks for the address of your own Stellar account, which becomes the market's admin: that key is never on a server.
+
+If a key leaks, the admin calls `set_people` with new ones, for example in Stellar's Lab with a wallet. That takes effect at once:
+
+| | |
+|---|---|
+| The operator's account | Whoever has it can call off jobs and leave out bids. The proof still stops a wrong winner |
+| The operator's sealing key | Can open jobs, and bids once bidding is over. Jobs that are taking bids at the moment of the change cannot be awarded any more: they are called off, and everybody has their money back |
+| The accounts that pay fees | Can spend what is on them, and nothing else. They are no part of the contract: just use others |
+| The judge's account, or its sealing key | Can decide the disputes that are open, or read them. Give the judge its old sealing key too (`MARKET_JUDGE_OLD_SEAL_SECRETS`), and it can still read complaints from before |
 
 ## What is where
 
@@ -142,14 +165,14 @@ Both paid requests answer `402` first, with `payTo` set to the market contract. 
 | `packages/sdk`, `packages/mcp` | For clients, hosts and agents |
 | `packages/runner` | Does the kinds of work a machine can check, each in a process of its own |
 | `apps/operator` | Opens the bids, awards jobs, minds the deadlines, takes x402 payments. It keeps nothing of its own: everything is in the contract |
-| `apps/host`, `apps/judge` | A host that runs by itself, and the stand-in judge |
+| `apps/host`, `apps/judge` | A host that runs by itself, and the judge |
 | `apps/site` | The market in the browser |
 | `tools/localnet` | The one-machine Stellar network for development |
 | `tools/private-fund` | Moves money to a fresh account through the private pool |
 
 ## Tests
 
-`npm test` covers everything in TypeScript, `npm run test:contracts` runs the contract with real proofs, and `npm run test:circuit` checks the rules with random jobs and with wrong outcomes that must be refused. All of it, `npm run local`, and the site in a browser run on every push.
+`npm test` covers everything in TypeScript, `npm run test:contracts` runs the contract with real proofs, and `npm run test:circuit` checks the rules with random jobs and with wrong outcomes that must be refused. All of it, `npm run local`, and the site in a browser run on every push, and once a week every dependency is checked for known holes.
 
 ## Licence
 

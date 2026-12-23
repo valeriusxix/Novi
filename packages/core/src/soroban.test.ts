@@ -1,16 +1,21 @@
-import { Account, Asset, Keypair, nativeToScVal, Networks, Operation, rpc, SorobanDataBuilder, StrKey, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk'
+import { Account, Address, Asset, Keypair, nativeToScVal, Networks, Operation, rpc, SorobanDataBuilder, StrKey, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk'
 import { describe, expect, it } from 'vitest'
 import {
   extendContractTtl,
   invoke,
   readFrom,
+  rpcServer,
   sendClassicOp,
+  signCall,
+  signerOfCall,
   simulateCall,
   submitTx,
   txOutcome,
   TX_VALID_SECONDS,
   TxRejectedError,
   TxUnknownError,
+  XLM_SAC_TESTNET,
+  type Call,
   type TxRef,
 } from './index.ts'
 
@@ -184,3 +189,62 @@ describe('contract data', () => {
   })
 })
 
+describe('what an account signs for somebody else to send', () => {
+  const [market, other] = [7, 9].map((n) => StrKey.encodeContract(Buffer.alloc(32, n)))
+  const me = key.publicKey()
+  const num = (n: bigint) => nativeToScVal(n, { type: 'i128' })
+  const who = (a: string) => new Address(a).toScVal()
+  const call: Call = { fn: 'bid', args: [num(5n)], pays: 100n }
+
+  const invocation = (contract: string, fn: string, args: xdr.ScVal[], inside: xdr.SorobanAuthorizedInvocation[] = []) =>
+    new xdr.SorobanAuthorizedInvocation({
+      function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(new xdr.InvokeContractArgs({ contractAddress: new Address(contract).toScAddress(), functionName: fn, args })),
+      subInvocations: inside,
+    })
+  const transfer = (from: string, to: string, amount: bigint, token = XLM_SAC_TESTNET, inside: xdr.SorobanAuthorizedInvocation[] = []) => invocation(token, 'transfer', [who(from), who(to), num(amount)], inside)
+  const entry = (rootInvocation: xdr.SorobanAuthorizedInvocation, signer = me) =>
+    new xdr.SorobanAuthorizationEntry({
+      credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(new xdr.SorobanAddressCredentials({ address: new Address(signer).toScAddress(), nonce: 1n, signatureExpirationLedger: 0, signature: xdr.ScVal.scvVoid() })),
+      rootInvocation,
+    })
+  /** Sign the call with an RPC that asks for these signatures. */
+  const asked = (...auth: xdr.SorobanAuthorizationEntry[]) => {
+    const simulateTransaction = async () => ({ id: '1', latestLedger: 1, events: [], _parsed: true, transactionData: {}, result: { auth, retval: xdr.ScVal.scvVoid() } })
+    return signCall({ simulateTransaction } as unknown as rpc.Server, key, market, call)
+  }
+
+  it('is the call it wants, and the payment that belongs to it', async () => {
+    const right = [invocation(market, 'bid', call.args), invocation(market, 'bid', call.args, [transfer(me, market, 100n)]), invocation(market, 'bid', call.args, [transfer(me, market, 40n)])]
+    for (const inv of right) {
+      const signed = await asked(entry(inv))
+      expect(signed.auth).toHaveLength(1)
+      expect(signerOfCall(signed)).toBe(me)
+    }
+  })
+
+  it('is nothing else, whatever the RPC says there is to sign', async () => {
+    const thief = Keypair.random().publicKey()
+    const bid = (...inside: xdr.SorobanAuthorizedInvocation[]) => invocation(market, 'bid', call.args, inside)
+    const wrong: Record<string, xdr.SorobanAuthorizationEntry[]> = {
+      'a transfer to somebody': [entry(transfer(me, thief, 1n))],
+      'the call and a transfer next to it': [entry(bid()), entry(transfer(me, thief, 1n))],
+      'the call twice': [entry(bid()), entry(bid())],
+      'another contract': [entry(invocation(other, 'bid', call.args))],
+      'another function': [entry(invocation(market, 'withdraw', call.args))],
+      'other arguments': [entry(invocation(market, 'bid', [num(6n)]))],
+      'more arguments': [entry(invocation(market, 'bid', [...call.args, num(6n)]))],
+      'a payment to somebody else': [entry(bid(transfer(me, thief, 100n)))],
+      'a larger payment': [entry(bid(transfer(me, market, 101n)))],
+      'a payment in another token': [entry(bid(transfer(me, market, 100n, other)))],
+      'two payments': [entry(bid(transfer(me, market, 50n), transfer(me, market, 50n)))],
+      'something inside the payment': [entry(bid(transfer(me, market, 100n, XLM_SAC_TESTNET, [transfer(me, thief, 1n)])))],
+      'somebody else’s signature': [entry(bid(), thief)],
+    }
+    for (const [what, auth] of Object.entries(wrong)) await expect(asked(...auth), what).rejects.toThrow('nothing was signed')
+  })
+
+  it('only over a connection that nobody can listen in on', () => {
+    for (const url of ['http://soroban.example', 'http://localhost.example', 'http://127.0.0.1.example:8000', 'ftp://127.0.0.1']) expect(() => rpcServer(url), url).toThrow(/has to start with https/)
+    for (const url of ['https://soroban.example', 'http://127.0.0.1:8000', 'http://localhost:8000/rpc', 'http://[::1]:8000']) expect(() => rpcServer(url), url).not.toThrow()
+  })
+})

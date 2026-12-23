@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { workProblem, xlmToStroops, type Weights, type Work } from '@market/core'
-import { roundLock, summarize, type Posting } from '@market/sdk'
+import { lockFor, summarize, type Posting } from '@market/sdk'
 import { me, post, useAct } from './account.ts'
+import { useConfig } from './chain.ts'
 import { OPERATOR_URL } from './config.ts'
 import { YourJobs } from './Yours.tsx'
 import { Choice, Field, Phase } from './ui.tsx'
@@ -114,6 +115,7 @@ function amount(text: string): bigint | undefined {
 /** The job as the chain will show it, next to what only you will know. */
 function Sealed({ work, summary, budget, wrong, window, care, maxTime }: { work: Work; summary: string; budget?: bigint; wrong: string | null; window: number; care: (typeof WEIGHTS)[number]; maxTime: number }) {
   const { price, rating, time } = care[2]
+  const { data: config } = useConfig()
   const inside = work.kind === 'custom' ? work.text : work.kind === 'primes' ? `Count the primes up to ${work.n.toLocaleString('en')}` : work.kind === 'hash' ? `Hash "${work.input}" ${work.rounds.toLocaleString('en')} times over` : ''
   return (
     <div className="preview">
@@ -124,7 +126,7 @@ function Sealed({ work, summary, budget, wrong, window, care, maxTime }: { work:
         </h2>
         <p className="say">{summary || <span className="muted">Your line about the work</span>}</p>
         <ul>
-          <li>{budget ? xlm(roundLock(budget)) : 'A round sum'} in escrow, more than the budget and never the budget itself</li>
+          <li>{budget && config ? xlm(lockFor(budget, config.minLock)) : 'A round sum'} in escrow, more than the budget and never the budget itself</li>
           <li>Bidding for {span(window)}, then up to {span(maxTime)} for the work</li>
           <li>
             Price counts for {price}, rating for {rating}, time for {time}

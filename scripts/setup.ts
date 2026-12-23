@@ -5,15 +5,17 @@
  *   2. uploads and deploys the market contract
  *   3. has five demo hosts join, each with an account and prices of its own,
  *      and marks them verified (which stands in for a check of their hardware)
+ *   4. hands the market to the admin account in MARKET_ADMIN (G...), if there is one. The key that
+ *      this script made for the admin is good for nothing after that.
  *
  * Run `npm run build:contracts` first. Safe to run again: it reuses what exists.
  */
 import { readFileSync } from 'node:fs'
-import { Keypair } from '@stellar/stellar-sdk'
-import { BEACON, calls, configScVal, contractLink, deployContract, friendbot, KeyCaller, MarketContract, rpcServer, sealKeyFrom, uploadWasm, XLM_SAC_TESTNET, xlmToStroops } from '@market/core'
+import { Keypair, StrKey } from '@stellar/stellar-sdk'
+import { BEACON, calls, configScVal, contractLink, deployContract, envOr, friendbot, KeyCaller, MarketContract, rpcServer, sealKeyFrom, uploadWasm, XLM_SAC_TESTNET, xlmToStroops } from '@market/core'
 import { HostClient } from '@market/sdk'
-import { judgeKeyFrom } from '@market/judge'
-import { sponsorOf } from '../apps/operator/src/sponsor.ts'
+import { judgeSealKey } from '@market/judge'
+import { sponsorsOf } from '../apps/operator/src/sponsor.ts'
 import { key, load, logTx, save, type DemoHost } from './lib/state.ts'
 
 /** Each is good at something, or quick, or cheap, so who wins depends on the job and on what its client cares about. */
@@ -28,15 +30,20 @@ const DEMO_HOSTS: Omit<DemoHost, 'key'>[] = [
 const FEE_BPS = 100
 /** A job of this price counts in full towards a rating. */
 const RATING_UNIT = xlmToStroops('1')
+/** The least a job locks. */
+const MIN_LOCK = xlmToStroops('1')
+
+const newAdmin = envOr('MARKET_ADMIN', '')
+if (newAdmin && !StrKey.isValidEd25519PublicKey(newAdmin)) throw new Error('MARKET_ADMIN has to be the address of an account (G...), and never its secret')
 
 const s = load()
 const server = rpcServer()
 
 console.log('Accounts')
 for (const host of DEMO_HOSTS.slice(s.hosts.length)) s.hosts.push({ ...host, key: Keypair.random().secret() })
-const [admin, operator, judge, client] = (['admin', 'operator', 'judge', 'client'] as const).map((role) => key(s, role))
+const [admin, operator, operatorSeal, sponsor, judge, judgeSeal, client] = (['admin', 'operator', 'operatorSeal', 'sponsor', 'judge', 'judgeSeal', 'client'] as const).map((role) => key(s, role))
 save(s)
-const accounts = [admin, operator, sponsorOf(operator), judge, client, ...s.hosts.map((h) => Keypair.fromSecret(h.key))]
+const accounts = [admin, operator, ...sponsorsOf(sponsor, 5), judge, client, ...s.hosts.map((h) => Keypair.fromSecret(h.key))]
 for (let i = 0; i < accounts.length; i += 4) await Promise.all(accounts.slice(i, i + 4).map((k) => friendbot(k.publicKey())))
 console.log(`  admin     ${admin.publicKey()}\n  operator  ${operator.publicKey()}\n  judge     ${judge.publicKey()}\n  client    ${client.publicKey()}\n  and ${s.hosts.length} hosts`)
 
@@ -52,10 +59,11 @@ if (s.market?.wasm !== code.wasmHash) {
       operator: operator.publicKey(),
       judge: judge.publicKey(),
       token: XLM_SAC_TESTNET,
-      sealKey: sealKeyFrom(operator.rawSecretKey()).publicKey,
-      judgeKey: judgeKeyFrom(judge).publicKey,
+      sealKey: sealKeyFrom(operatorSeal.rawSecretKey(), 'operator').publicKey,
+      judgeKey: judgeSealKey(judgeSeal).publicKey,
       feeBps: FEE_BPS,
       ratingUnit: RATING_UNIT,
+      minLock: MIN_LOCK,
       beaconGenesis: BEACON.genesis,
       beaconPeriod: BEACON.period,
     }),
@@ -79,3 +87,7 @@ for (const host of s.hosts) {
 const verified = new Set((await market.hosts()).filter((h) => h.verified).map((h) => h.id))
 for (const host of s.hosts) if (!verified.has(host.id!)) logTx(s, `verify host ${host.id}`, (await market.send(asAdmin, calls.setVerified(host.id!, true))).hash)
 console.log(`  ${s.hosts.length} hosts can bid`)
+
+if (newAdmin && (await market.config(true)).admin === admin.publicKey()) {
+  logTx(s, `hand the market to its admin ${newAdmin}`, (await market.send(asAdmin, calls.setAdmin(newAdmin))).hash)
+}

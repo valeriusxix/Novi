@@ -11,9 +11,11 @@
  *   MARKET_HOST_PACE      seconds it promises for each core-second (default 3)
  *   MARKET_HOST_MODEL     Hugging Face model id for text generation (needs @huggingface/transformers)
  *   MARKET_HOST_MAX_JOBS  jobs it takes on at once (default 2)
+ *   MARKET_HOST_MAX_DEPOSIT        the most it puts up as a deposit for one job, in XLM (default 5)
+ *   MARKET_HOST_MAX_DEPOSIT_RATIO  and for each XLM that it asks (default 10)
  */
 import { Keypair } from '@stellar/stellar-sdk'
-import { envInt, envOr, MarketContract, requireEnv, rpcServer } from '@market/core'
+import { envInt, envOr, MarketContract, requireEnv, rpcServer, xlmToStroops } from '@market/core'
 import { HostClient } from '@market/sdk'
 import { startHost } from './run.ts'
 
@@ -31,6 +33,8 @@ const agent = await startHost({
   pace: envInt('MARKET_HOST_PACE', 3, { min: 1, max: 1000 }),
   model: envOr('MARKET_HOST_MODEL', '') || undefined,
   maxJobs: envInt('MARKET_HOST_MAX_JOBS', 2, { min: 1 }),
+  maxDeposit: xlmToStroops(envOr('MARKET_HOST_MAX_DEPOSIT', '5')),
+  maxDepositRatio: envInt('MARKET_HOST_MAX_DEPOSIT_RATIO', 10, { min: 1 }),
 })
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.once(signal, () => {

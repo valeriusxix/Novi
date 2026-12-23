@@ -1,18 +1,21 @@
 /**
  * Puts the public testnet demo online: gives the market that `testnet:setup`
- * just made, with the keys of its operator, judge and demo hosts, to the
- * Railway service that runs apps/operator/src/serve.ts, and starts it. Run by the Go live workflow.
+ * just made to three services of a Railway project, which all deploy this
+ * repository: its operator, its judge and the demo hosts. Each gets its own
+ * keys and not the others'. Run by the Go live workflow.
  *
- *   RAILWAY_TOKEN   a project token of the Railway project that deploys this repository
+ *   RAILWAY_TOKEN       a project token of that project
+ *   GITHUB_REPOSITORY   owner/name of this repository, as GitHub Actions sets it
  *
+ * The project needs one service to begin with, and this makes the other two.
  * Testnet keys only. They go to Railway's variables and nowhere else, and none is printed.
  */
-import railway from '../railway.json' with { type: 'json' }
 import { requireEnv } from '@market/core'
-import { until } from './lib/processes.ts'
-import { load, serverSettings } from './lib/state.ts'
+import { PROGRAMS, sleep, until } from './lib/processes.ts'
+import { load, settingsOf } from './lib/state.ts'
 
 const token = requireEnv('RAILWAY_TOKEN')
+const repo = requireEnv('GITHUB_REPOSITORY')
 
 /** Railway's public GraphQL API, authorised by the project token. */
 async function api<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
@@ -27,65 +30,107 @@ async function api<T>(query: string, variables: Record<string, unknown> = {}): P
   return data
 }
 
-const settings = serverSettings(load())
+type Program = keyof typeof PROGRAMS
+interface Service {
+  id: string
+  name: string
+  createdAt: string
+  serviceInstances: { edges: { node: { environmentId: string; source: { repo?: string } | null } }[] }
+}
+
+const settings = settingsOf(load())
 
 const { projectToken } = await api<{ projectToken: { project: { id: string; name: string }; environment: { id: string; name: string } } }>(
   'query { projectToken { project { id name } environment { id name } } }',
 )
 const [projectId, environmentId] = [projectToken.project.id, projectToken.environment.id]
-const { project } = await api<{ project: { services: { edges: { node: { id: string; name: string } }[] } } }>(
-  'query($id: String!) { project(id: $id) { services { edges { node { id name } } } } }',
-  { id: projectId },
-)
-const services = project.services.edges.map((e) => e.node)
-console.log(`Project ${projectToken.project.name}, ${projectToken.environment.name}. Services: ${services.map((s) => s.name).join(', ') || 'none'}`)
-// The token opens one project. More than one service in it could mean that this is somebody else's, so touch nothing.
-if (services.length !== 1) throw new Error('This needs a Railway project of its own, with one service in it: this repository.')
-const serviceId = services[0].id
-const at = { projectId, environmentId, serviceId }
 
-// The service may have a start command of its own, which wins over railway.json. Set it to the same.
-const { build, deploy } = railway
+/** The services of the project, oldest first: that is how a later run knows which is which. */
+async function listServices(): Promise<Service[]> {
+  const { project } = await api<{ project: { services: { edges: { node: Service }[] } } }>(
+    'query($id: String!) { project(id: $id) { services { edges { node { id name createdAt serviceInstances { edges { node { environmentId source { repo } } } } } } } } }',
+    { id: projectId },
+  )
+  return project.services.edges.map((e) => e.node).sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+}
+
+const services = await listServices()
+console.log(`Project ${projectToken.project.name}, ${projectToken.environment.name}. Services: ${services.map((s) => s.name).join(', ') || 'none'}`)
+// The token opens one project. If anything else runs there it could be somebody else's, so touch nothing.
+const ours = (s: Service) => s.serviceInstances.edges.some(({ node }) => node.environmentId === environmentId && node.source?.repo?.toLowerCase() === repo.toLowerCase())
+if (services.length < 1 || services.length > 3 || !services.every(ours)) throw new Error(`This needs a Railway project of its own, with nothing in it but services that deploy ${repo}: one, or the three that an earlier run left.`)
+
+const programs = Object.keys(PROGRAMS) as Program[] // the operator first, as it is the one there is to begin with
+for (const name of programs.slice(services.length)) {
+  try {
+    await api('mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id } }', {
+      input: { projectId, environmentId, name, source: { repo }, branch: 'main', variables: { ...settings[name], MARKET_PROGRAM: name } },
+    })
+    console.log(`Added a service for the ${name}`)
+    await sleep(1500) // so that they were not made in the same second
+  } catch (e) {
+    throw new Error(`${e instanceof Error ? e.message : e}\nThis token may not add a service. Add ${3 - services.length} by hand (Create > GitHub Repo > ${repo}), and start this again.`)
+  }
+}
+
+const place = Object.fromEntries((await listServices()).map((s, i) => [programs[i], s.id])) as Record<Program, string>
+for (const name of programs) {
+  // All of its variables are replaced, so that no key of an earlier market stays behind.
+  await api('mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }', {
+    input: { projectId, environmentId, serviceId: place[name], replace: true, skipDeploys: true, variables: { ...settings[name], MARKET_PROGRAM: name, RAILWAY_DEPLOYMENT_DRAINING_SECONDS: '60' } },
+  })
+}
+
+// Only the operator is there for others to call.
+const at = { projectId, environmentId, serviceId: place.operator }
 await api('mutation($serviceId: String!, $environmentId: String!, $input: ServiceInstanceUpdateInput!) { serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input) }', {
-  serviceId,
+  serviceId: place.operator,
   environmentId,
-  input: { startCommand: deploy.startCommand, buildCommand: build.buildCommand, healthcheckPath: deploy.healthcheckPath, healthcheckTimeout: deploy.healthcheckTimeout },
-})
-// A volume keeps a note of x402 payments that are on their way across restarts. Railway allows one per service.
-await api('mutation($input: VolumeCreateInput!) { volumeCreate(input: $input) { id } }', { input: { ...at, mountPath: '/data' } }).then(
-  () => console.log('Added a disk for payments that are on their way'),
-  () => console.log('No disk added: the service most likely has one already'),
-)
-await api('mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }', {
-  input: {
-    ...at,
-    skipDeploys: true,
-    variables: {
-      ...settings,
-      RAILWAY_DEPLOYMENT_DRAINING_SECONDS: String(deploy.drainingSeconds),
-    },
-  },
-})
+  input: { healthcheckPath: '/health', healthcheckTimeout: 120 },
+}).catch((e) => console.log(`Railway will not wait for the operator to be healthy before it sends traffic (${e instanceof Error ? e.message : e})`))
 const { domains } = await api<{ domains: { serviceDomains: { domain: string }[] } }>(
   'query($projectId: String!, $environmentId: String!, $serviceId: String!) { domains(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId) { serviceDomains { domain } } }',
   at,
 )
 const domain =
   domains.serviceDomains[0]?.domain ??
-  (await api<{ serviceDomainCreate: { domain: string } }>('mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { domain } }', { input: { environmentId, serviceId } })).serviceDomainCreate.domain
-await api('mutation($serviceId: String!, $environmentId: String!) { serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId) }', { serviceId, environmentId })
-console.log(`Started a deploy to https://${domain}`)
+  (await api<{ serviceDomainCreate: { domain: string } }>('mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { domain } }', { input: { environmentId, serviceId: place.operator } }))
+    .serviceDomainCreate.domain
 
+const deploys = await Promise.all(
+  programs.map(async (name) => {
+    const { serviceInstanceDeployV2: id } = await api<{ serviceInstanceDeployV2: string }>(
+      'mutation($serviceId: String!, $environmentId: String!) { serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId) }',
+      { serviceId: place[name], environmentId },
+    )
+    return { name, id }
+  }),
+)
+console.log(`Started all three, with the operator at https://${domain}`)
+
+for (const { name, id } of deploys) {
+  const status = await until(
+    `the ${name}`,
+    async () => {
+      const { deployment } = await api<{ deployment: { status: string } }>('query($id: String!) { deployment(id: $id) { status } }', { id })
+      return ['SUCCESS', 'FAILED', 'CRASHED', 'REMOVED', 'SKIPPED'].includes(deployment.status) && deployment.status
+    },
+    900,
+    5,
+  )
+  if (status !== 'SUCCESS') throw new Error(`the ${name} did not start: Railway says ${status}. Its logs there say why`)
+  console.log(`  the ${name} runs`)
+}
 await until(
-  'the operator',
+  'an answer from the operator',
   async () => {
     const res = await fetch(`https://${domain}/info`, { signal: AbortSignal.timeout(10_000) })
-    return ((await res.json()) as { market?: string }).market === settings.MARKET_CONTRACT
+    return ((await res.json()) as { market?: string }).market === settings.operator.MARKET_CONTRACT
   },
-  600,
+  120,
 )
 console.log(`
-The operator is up. For the site (apps/site/src/config.ts, and connect-src in vercel.json):
+The market is up. For the site (apps/site/src/config.ts, and connect-src in vercel.json):
 
-  market contract  ${settings.MARKET_CONTRACT}
+  market contract  ${settings.operator.MARKET_CONTRACT}
   operator         https://${domain}`)

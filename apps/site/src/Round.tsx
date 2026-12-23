@@ -48,7 +48,7 @@ export function shownFrom(j: Job, now: number): Shown {
     disputed: [0.3, 'is before the judge'],
     paid: [1, 'did it and was paid'],
     refunded: [0.12, 'got it wrong'],
-    split: [0.5, 'got half'],
+    undecided: [0.3, 'got no verdict'],
   }[j.state as string] ?? [1, 'won']
   const left = j.state === 'working' && j.dueAt && j.dueAt > now ? { seconds: j.dueAt - now, of: j.winner!.time } : undefined
   return { bids, winner, lit: lit as number, caption: caption as string, left }

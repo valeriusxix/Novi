@@ -1,6 +1,6 @@
 import { Keypair } from '@stellar/stellar-sdk'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { best, checkEvidence, sealKeyFrom, type AwardArgs, type Job, type Limits, type Offer } from '@market/core'
+import { best, checkEvidence, type AwardArgs, type Job, type Limits, type Offer } from '@market/core'
 import { FakeMarket } from '@market/core/testing'
 import type { Prover, Slot } from '@market/prover'
 import { HostClient, MarketClient } from '@market/sdk'
@@ -21,7 +21,7 @@ const prover: Pick<Prover, 'prove'> = {
   },
 }
 
-const award = async (job: Job) => workOutAward(job, market.beacon.signature(job.round, Date.now() + 9e6)!, { market: market.contract, sealKey: sealKeyFrom(market.operator.rawSecretKey()), prover })
+const award = async (job: Job) => workOutAward(job, market.beacon.signature(job.round, Date.now() + 9e6)!, { market: market.contract, sealKey: market.operatorSeal, prover })
 
 beforeEach(async () => {
   market = new FakeMarket()

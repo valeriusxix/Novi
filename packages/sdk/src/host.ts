@@ -3,6 +3,7 @@ import {
   BEACON,
   calls,
   detailsHash,
+  isSealKey,
   KeyCaller,
   openHandover,
   sealKeyFrom,
@@ -19,6 +20,7 @@ import {
   type SealKey,
   type SentTx,
 } from '@market/core'
+import { checkLeftOut, type LeftOut } from './audit.ts'
 
 export interface HostClientOptions {
   market: MarketContract
@@ -66,19 +68,26 @@ export class HostClient {
     return id
   }
 
-  /** Commit to an offer for a job and seal it. */
+  /** The bids that the operator left out of a job, and whether it had a reason (see audit.ts). */
+  leftOut(job: Job): Promise<LeftOut[]> {
+    return checkLeftOut(this.market, job, this.beacon)
+  }
+
+  /** Commit to an offer for a job and seal it. Refuses a job whose result nobody could deliver: its winner would lose the deposit. */
   async seal(job: Job, offer: Offer): Promise<SealedOffer> {
-    const { sealKey } = await this.market.config()
+    if (!isSealKey(job.terms.replyKey)) throw new Error('no result can be sealed for the client of this job, so whoever wins it cannot deliver')
+    const { sealKey } = await this.market.config(true)
     return sealOffer(offer, { tag: this.market.tag(job.id), who: await this.id(), round: job.round }, { operator: sealKey, beacon: this.beacon })
   }
 
   /** Bid for a job. The deposit is locked with it. Standing by means that you take over if the winner lets the job down. */
   async bid(job: Job, offer: Offer, standby = true): Promise<SentTx> {
-    return this.market.send(this.caller, calls.bid(job.id, await this.id(), await this.seal(job, offer), standby))
+    return this.market.send(this.caller, calls.bid(job, await this.id(), await this.seal(job, offer), standby))
   }
 
-  /** The full job, for its winner. Undefined if it does not open or is not the job that was posted, and then it should be handed back. */
+  /** The full job, for its winner. Undefined if it does not open, is not the job that was posted or cannot be delivered, and then it should be handed back. */
   async handover(job: Job): Promise<FullJob | undefined> {
+    if (!isSealKey(job.terms.replyKey)) return undefined
     const letter = await this.market.paper(job.id, 'handover')
     const full = letter && openHandover(letter, this.market.tag(job.id), this.boxKey)
     return full && Buffer.from(detailsHash(full)).equals(Buffer.from(job.terms.details)) ? full : undefined

@@ -12,7 +12,8 @@ const DIR = new URL('../../.market/', import.meta.url)
 const NAME = envOr('MARKET_STATE', 'testnet')
 const FILE = new URL(`${NAME}.json`, DIR)
 
-export type Role = 'admin' | 'operator' | 'judge' | 'client' | 'fresh'
+/** Each role has a key of its own, and so do the two that others seal for (`…Seal`). */
+export type Role = 'admin' | 'operator' | 'operatorSeal' | 'sponsor' | 'judge' | 'judgeSeal' | 'client' | 'fresh'
 
 export interface DemoHost {
   name: string
@@ -65,13 +66,24 @@ export function logTx(s: State, label: string, hash: string): void {
   console.log(`  ✓ ${label}\n    ${txLink(hash)}`)
 }
 
-/** The settings of apps/operator/src/serve.ts for the market that is set up: its operator, its judge and the demo hosts. */
-export function serverSettings({ market, keys, hosts }: State): Record<'MARKET_OPERATOR_SECRET' | 'MARKET_JUDGE_SECRET' | 'MARKET_CONTRACT' | 'MARKET_HOSTS', string> {
-  if (!keys.operator || !keys.judge || !market || hosts.some((h) => h.id === undefined)) throw new Error('No market is set up. Run `npm run testnet:setup` first.')
+/**
+ * The settings of the three programs that a public market runs on: its
+ * operator, its judge and the demo hosts. Each gets its own secrets and
+ * nobody else's, so they can run in different places.
+ */
+export interface Settings {
+  operator: Record<'MARKET_CONTRACT' | 'MARKET_OPERATOR_SECRET' | 'MARKET_OPERATOR_SEAL_SECRET' | 'MARKET_SPONSOR_SECRET', string>
+  judge: Record<'MARKET_CONTRACT' | 'MARKET_JUDGE_SECRET' | 'MARKET_JUDGE_SEAL_SECRET', string>
+  hosts: Record<'MARKET_CONTRACT' | 'MARKET_HOSTS', string>
+}
+
+export function settingsOf({ market, keys, hosts }: State): Settings {
+  const { operator, operatorSeal, sponsor, judge, judgeSeal } = keys
+  if (!operator || !operatorSeal || !sponsor || !judge || !judgeSeal || !market || hosts.some((h) => h.id === undefined)) throw new Error('No market is set up. Run `npm run testnet:setup` first.')
+  const MARKET_CONTRACT = market.id
   return {
-    MARKET_OPERATOR_SECRET: keys.operator,
-    MARKET_JUDGE_SECRET: keys.judge,
-    MARKET_CONTRACT: market.id,
-    MARKET_HOSTS: JSON.stringify(hosts.map((h) => ({ secret: h.key, price: h.price, pace: h.pace }))),
+    operator: { MARKET_CONTRACT, MARKET_OPERATOR_SECRET: operator, MARKET_OPERATOR_SEAL_SECRET: operatorSeal, MARKET_SPONSOR_SECRET: sponsor },
+    judge: { MARKET_CONTRACT, MARKET_JUDGE_SECRET: judge, MARKET_JUDGE_SEAL_SECRET: judgeSeal },
+    hosts: { MARKET_CONTRACT, MARKET_HOSTS: JSON.stringify(hosts.map((h) => ({ secret: h.key, price: h.price, pace: h.pace }))) },
   }
 }

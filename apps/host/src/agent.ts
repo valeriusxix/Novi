@@ -1,4 +1,4 @@
-import { isOver, isSealKey, refusal, type Job, type Offer, type WorkKind } from '@market/core'
+import { isSealKey, JobWatch, refusal, stroopsToXlm, xlmToStroops, type Job, type Offer, type WorkKind } from '@market/core'
 import { runWork } from '@market/runner'
 import { coreSecondsIn, summarize, type HostClient } from '@market/sdk'
 import { priceWhenBusy, readPrices } from './prices.ts'
@@ -13,6 +13,10 @@ export interface AgentOptions {
   model?: string
   /** Jobs it takes on at once. Default 2. */
   maxJobs?: number
+  /** The most it puts up as a deposit for one job, in stroops. The client sets the deposit, with what it locks. Default 5 XLM. */
+  maxDeposit?: bigint
+  /** The most it puts up for each stroop it asks. Default 10. */
+  maxDepositRatio?: number
   /** Milliseconds between looks at the market. Default 2000. */
   pollMs?: number
   log?: (message: string) => void
@@ -35,16 +39,22 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 export class HostAgent {
   private readonly prices: (kind: WorkKind) => bigint | undefined
   private readonly log: (message: string) => void
-  /** Jobs it has decided about: a bid is out, or it stays away. */
+  /** Open jobs it has decided about: a bid is out, or it stays away. */
   private decided = new Set<number>()
   /** Jobs it has bid for that are not over, and those among them it is working on. */
   private standing = new Set<number>()
   private working = new Map<number, AbortController>()
+  private readonly watch: JobWatch
+  /** Jobs where the operator left our bid out, once that has been looked into. */
+  private audited = new Set<number>()
+  /** Set when the operator turned out to have left out a good bid of ours. */
+  private cheated = false
   private timer?: NodeJS.Timeout
 
   constructor(private readonly opts: AgentOptions) {
     this.prices = readPrices(opts.price)
     this.log = opts.log ?? console.log
+    this.watch = new JobWatch(opts.host.market)
   }
 
   /** What it can do. */
@@ -69,37 +79,55 @@ export class HostAgent {
 
   /** Read the market, bid for what is new, and start on what it has won. */
   async look(): Promise<void> {
-    const { host } = this.opts
-    const id = await host.id()
-    const latest = await host.market.recent(20)
-    const seen = new Set(latest.map((j) => j.id))
-    const older = await Promise.all([...this.standing].filter((n) => !seen.has(n)).map((n) => host.market.job(n)))
-    for (const job of [...latest, ...older]) {
-      const mine = job.bids.some((b) => b.hostId === id)
-      if (mine && !isOver(job.state) && job.state !== 'delivered' && job.state !== 'disputed') this.standing.add(job.id)
-      else this.standing.delete(job.id)
-      if (mine) this.decided.add(job.id)
+    const id = await this.opts.host.id()
+    const mine = (job: Job) => job.bids.find((b) => b.hostId === id)
+    // All jobs that go on, and not only the latest: one that was won before a restart may be an old one by now.
+    const read = await this.watch.look({ close: (job) => mine(job) !== undefined })
+    // Also in jobs that are over: a job can end with the award that left our bid out.
+    for (const job of read) if (mine(job)?.unreadable && !this.audited.has(job.id)) void this.audit(job, id)
+    // A bid takes a ledger, so the job whose bidding ends first comes first.
+    const jobs = [...this.watch.jobs.values()].sort((a, b) => a.terms.closesAt - b.terms.closesAt || a.id - b.id)
+    const mayNeedUs = (job: Job, bid = mine(job)) => bid && !bid.tried && !bid.unreadable && job.state !== 'delivered' && job.state !== 'disputed'
+    this.standing = new Set(jobs.filter((j) => mayNeedUs(j)).map((j) => j.id))
+    for (const job of jobs) {
       if (job.state === 'working' && job.winner?.hostId === id && !this.working.has(job.id)) void this.work(job)
-      if (job.state === 'open' && !this.decided.has(job.id)) await this.consider(job)
+      if (job.state === 'open' && !mine(job) && !this.decided.has(job.id)) await this.consider(job)
+    }
+  }
+
+  /** The operator left our bid out of a job. It has to have shown that the bid does not open, and we know that ours do. */
+  private async audit(job: Job, id: number): Promise<void> {
+    this.audited.add(job.id)
+    try {
+      const mine = (await this.opts.host.leftOut(job)).find((l) => l.hostId === id)
+      if (mine?.fair !== false) return this.log(`the operator left our bid for job ${job.id} out, ${mine?.fair ? 'and it does not open' : 'and why cannot be told any more'}`)
+      this.cheated = true
+      this.log(`WARNING: the operator left out our bid for job ${job.id} although it opens. It cannot be trusted, so this host bids no more in this market`)
+    } catch (e) {
+      this.audited.delete(job.id) // again with the next look
+      this.log(`could not check why the operator left out our bid for job ${job.id}: ${errText(e)}`)
     }
   }
 
   /** What it would do a job for, or undefined if it would rather not. */
-  offer(job: Pick<Job, 'terms'>): Offer | undefined {
-    const { terms } = job
+  offer(job: Pick<Job, 'terms' | 'deposit'>): Offer | undefined {
+    const { terms, deposit } = job
+    const { maxDeposit = xlmToStroops('5'), maxDepositRatio = 10 } = this.opts
     const kind = terms.kind as WorkKind
     const size = coreSecondsIn(terms.summary)
     const price = this.kinds.includes(kind) ? this.prices(kind) : undefined
     if (price === undefined || size === undefined || !isSealKey(terms.replyKey)) return undefined
     const ask = priceWhenBusy(price * BigInt(size), this.working.size)
     const time = OVERHEAD + Math.ceil(size * (this.opts.pace ?? 3))
+    // A deposit is a tenth of what the client locks, so a client can ask for a big one with a small job.
+    if (deposit > maxDeposit || deposit > ask * BigInt(maxDepositRatio)) return undefined
     // More than the client has locked is more than its budget, whatever that is.
     return ask <= terms.lock && time <= terms.maxTime ? { price: ask, time } : undefined
   }
 
   private async consider(job: Job): Promise<void> {
     const { host, maxJobs = 2 } = this.opts
-    if (this.standing.size >= maxJobs) return // there may be room before bidding ends
+    if (this.cheated || this.standing.size >= maxJobs) return // there may be room before bidding ends
     const left = job.terms.closesAt - Date.now() / 1000
     const offer = left >= BID_TAKES && job.client !== host.key.publicKey() ? this.offer(job) : undefined
     this.decided.add(job.id)
@@ -107,7 +135,7 @@ export class HostAgent {
     try {
       await host.bid(job, offer)
       this.standing.add(job.id)
-      this.log(`bid for job ${job.id}`)
+      this.log(`bid for job ${job.id}, with a deposit of ${stroopsToXlm(job.deposit)} XLM`)
     } catch (e) {
       this.log(`could not bid for job ${job.id}: ${refusal(e) ?? errText(e)}`)
     }

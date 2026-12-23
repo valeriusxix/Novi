@@ -10,12 +10,12 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { envOr, TESTNET } from '@market/core'
-import { ROOT, sleep, start, startScript, stopAll, until } from './lib/processes.ts'
-import { load, serverSettings } from './lib/state.ts'
+import { ROOT, sleep, start, startMarket, stopAll, until } from './lib/processes.ts'
+import { load, settingsOf } from './lib/state.ts'
 
 const [OPERATOR, SITE, DRIVER] = [8787, 4173, 4460]
 const OUT = `${ROOT}.market/e2e/`
-const settings = serverSettings(load())
+const settings = settingsOf(load())
 const vite = [process.execPath, 'node_modules/vite/bin/vite.js']
 
 let closeBrowser: (() => Promise<unknown>) | undefined
@@ -45,13 +45,13 @@ async function openBrowser() {
 async function main() {
   mkdirSync(OUT, { recursive: true })
   const env = {
-    VITE_MARKET_CONTRACT: settings.MARKET_CONTRACT,
+    VITE_MARKET_CONTRACT: settings.operator.MARKET_CONTRACT,
     VITE_MARKET_OPERATOR_URL: `http://127.0.0.1:${OPERATOR}`,
     ...(TESTNET.rpcUrl.startsWith('http:') && { VITE_MARKET_RPC_URL: TESTNET.rpcUrl, VITE_MARKET_FRIENDBOT_URL: TESTNET.friendbotUrl, VITE_MARKET_BEACON: process.env.MARKET_BEACON! }),
   }
   execFileSync(vite[0], [vite[1], 'build', 'apps/site'], { cwd: ROOT, env: { ...process.env, ...env }, stdio: 'inherit' })
   start('site', [...vite, 'preview', 'apps/site', '--port', String(SITE), '--strictPort'], env)
-  startScript('server', 'apps/operator/src/serve.ts', { ...settings, PORT: String(OPERATOR), MARKET_STATE_DIR: 'none' })
+  startMarket(settings, OPERATOR)
   await until('the site', () => fetch(`http://localhost:${SITE}`).then((r) => r.ok))
   await until('the operator', () => fetch(`http://127.0.0.1:${OPERATOR}/health`).then((r) => r.ok), 120)
 

@@ -4,9 +4,6 @@
   "private": true,
   "type": "module",
   "description": "MCP server: lets an agent put out jobs in the market, and take them on",
-  "bin": {
-    "market-mcp": "./bin/market-mcp.mjs"
-  },
   "scripts": {
     "start": "tsx src/server.ts",
     "test": "vitest run"

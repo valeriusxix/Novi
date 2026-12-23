@@ -13,7 +13,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "exec node --import tsx apps/operator/src/serve.ts",
+    "start": "exec node --import tsx scripts/start.ts",
     "local": "tsx scripts/local.ts",
     "build:contracts": "tsx scripts/build-contracts.ts",
     "build:prover": "tsx scripts/build-prover.ts",
@@ -26,7 +26,8 @@
     "testnet:e2e": "tsx scripts/e2e.ts",
     "host": "node --import tsx apps/host/src/main.ts",
     "mcp": "node packages/mcp/bin/market-mcp.mjs",
-    "operator": "node --import tsx apps/operator/src/main.ts"
+    "operator": "node --import tsx apps/operator/src/main.ts",
+    "judge": "node --import tsx apps/judge/src/main.ts"
   },
   "dependencies": {
     "tsx": "^4.19.0"

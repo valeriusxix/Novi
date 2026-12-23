@@ -1,4 +1,4 @@
-import { calls, isOver, roundTime, type Beacon, type Call, type Caller, type Job } from '@market/core'
+import { calls, JobWatch, roundTime, type Beacon, type Call, type Caller, type Job } from '@market/core'
 import { workOutAward, type Bench } from './award.ts'
 import { errText, type Log } from './util.ts'
 
@@ -24,24 +24,20 @@ export interface KeeperOptions extends Bench {
  * stop at any moment, and start again anywhere with the operator's key.
  */
 export class Keeper {
-  /** Jobs that are not over, as last seen. */
-  private jobs = new Map<number, Job>()
+  private readonly watch: JobWatch
   private busy = new Set<number>()
   private failed = new Map<number, { times: number; until: number }>()
-  /** Jobs below this number have been looked at. */
-  private seen = 0
-  /** When every job was last read, in case somebody took one a step further before it was due. */
-  private readAll = 0
   private timer?: NodeJS.Timeout
   private readonly log: Log
 
   constructor(private readonly opts: KeeperOptions) {
     this.log = opts.log ?? console.log
+    this.watch = new JobWatch(opts.market)
   }
 
   /** Jobs that are still going on. */
   get active(): number {
-    return this.jobs.size
+    return this.watch.jobs.size
   }
 
   start(): void {
@@ -61,39 +57,16 @@ export class Keeper {
 
   /** Read what is new, and take the steps that are due. */
   async look(): Promise<void> {
-    const { market } = this.opts
-    // The latest twenty come in one read, so only jobs that go on for long are read one by one.
-    const fresh = new Set<number>()
-    let before = 0
-    let oldest: number
-    do {
-      const page = await market.recent(20, before)
-      for (const job of page) {
-        fresh.add(job.id)
-        this.note(job)
-      }
-      oldest = page.at(-1)?.id ?? 0
-      before = oldest
-    } while (oldest > this.seen)
-    this.seen = Math.max(this.seen, ...[...fresh].map((id) => id + 1))
-    const now = Date.now() / 1000
-    const all = now - this.readAll > 30
-    if (all) this.readAll = now
-    const older = [...this.jobs.values()].filter((job) => !fresh.has(job.id) && (all || now >= nextStepAt(job, this.opts.beacon)))
-    await Promise.all(older.map(async ({ id }) => this.note(await market.job(id))))
-    for (const job of this.jobs.values()) {
-      if (now < nextStepAt(job, this.opts.beacon) || this.busy.has(job.id) || now < (this.failed.get(job.id)?.until ?? 0)) continue
+    const { jobs } = this.watch
+    const isDue = (job: Job) => Date.now() / 1000 >= nextStepAt(job, this.opts.beacon)
+    // A job whose step is being taken is about to change, and is read again after that.
+    await this.watch.look({ close: isDue, skip: (id) => this.busy.has(id) })
+    for (const id of this.failed.keys()) if (!jobs.has(id)) this.failed.delete(id)
+    for (const job of jobs.values()) {
+      if (!isDue(job) || this.busy.has(job.id) || Date.now() / 1000 < (this.failed.get(job.id)?.until ?? 0)) continue
       this.busy.add(job.id)
       void this.step(job).finally(() => this.busy.delete(job.id))
     }
-  }
-
-  private note(job: Job): void {
-    if (this.busy.has(job.id)) return // it is about to change, and is read again after that
-    if (isOver(job.state)) {
-      this.jobs.delete(job.id)
-      this.failed.delete(job.id)
-    } else this.jobs.set(job.id, job)
   }
 
   private async step(job: Job): Promise<void> {
@@ -103,9 +76,7 @@ export class Keeper {
       const { hash } = await market.send(caller, call)
       this.failed.delete(job.id)
       this.log(`job ${job.id}: ${why} (${hash})`)
-      const after = await market.job(job.id)
-      this.busy.delete(job.id)
-      this.note(after)
+      this.watch.note(await market.job(job.id))
     } catch (e) {
       const times = (this.failed.get(job.id)?.times ?? 0) + 1
       this.failed.set(job.id, { times, until: Date.now() / 1000 + Math.min(60, 2 ** times) })
@@ -129,7 +100,7 @@ export class Keeper {
       case 'delivered':
         return { call: calls.settle(id), why: 'the client said nothing in time, so the host is paid' }
       case 'disputed':
-        return { call: calls.split(id), why: 'the judge did not decide in time, so both share' }
+        return { call: calls.close(id), why: 'the judge did not decide in time, so nobody gets the price' }
       default:
         throw new Error(`nothing is due for a job that is ${job.state}`)
     }

@@ -1,6 +1,6 @@
 import { Keypair } from '@stellar/stellar-sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Beacon, KeyCaller, sealKeyFrom } from '@market/core'
+import { Beacon, KeyCaller } from '@market/core'
 import { FakeMarket } from '@market/core/testing'
 import { HostClient, MarketClient } from '@market/sdk'
 import { Keeper } from './keeper.ts'
@@ -36,7 +36,7 @@ beforeEach(async () => {
   keeper = new Keeper({
     market: market.contract,
     caller: new KeyCaller(market.operator),
-    sealKey: sealKeyFrom(market.operator.rawSecretKey()),
+    sealKey: market.operatorSeal,
     beacon: new Beacon(info, fetchRound as typeof fetch),
     prover: { prove: async ({ slots }) => ({ winner: 0, ...('opened' in slots[0] ? slots[0].opened : { price: 0n, time: 0 }), proof: new Uint8Array(256) }) },
     log: (m) => log.push(m),
@@ -68,7 +68,7 @@ describe('the keeper', () => {
   })
 
   it('moves a job on when somebody lets a deadline pass', async () => {
-    for (const [state, step] of [['working', 'expire'], ['delivered', 'settle'], ['disputed', 'split']] as const) {
+    for (const [state, step] of [['working', 'expire'], ['delivered', 'settle'], ['disputed', 'close']] as const) {
       const id = await post()
       market.set(id, state, { due_at: BigInt(now() + 20), winner: 0, hosts: [0], ratings: [500], commitments: [new Uint8Array(32)], bids: 1 })
       await pass(24)

@@ -49,8 +49,8 @@ export function standing(j: Job, now = Date.now() / 1000): string {
       return j.bids.length ? 'Called off' : 'Nobody bid'
     case 'refunded':
       return 'Refunded by the judge'
-    case 'split':
-      return 'Split, no verdict'
+    case 'undecided':
+      return 'Ended without a verdict'
   }
 }
 

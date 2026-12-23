@@ -8,7 +8,7 @@ use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Symbol, 
 pub enum Error {
     InvalidConfig = 100,
     InvalidAmount = 101,
-    /// The money the operator says was paid in is not there.
+    /// There is no such money here that nobody asked for.
     NotPaidIn = 102,
 
     HostNotFound = 110,
@@ -39,7 +39,8 @@ pub enum Error {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
-    /// Can replace the operator and the judge, and marks hosts as verified.
+    /// Can replace the operator, the judge and itself, marks hosts as verified,
+    /// and sends back money that came in by mistake.
     pub admin: Address,
     /// Opens the bids once their time has come and awards each job, with a proof.
     pub operator: Address,
@@ -57,6 +58,8 @@ pub struct Config {
     pub fee_bps: u32,
     /// A job of this price counts in full towards a host's rating, and a smaller one for less.
     pub rating_unit: i128,
+    /// The least a job locks. Every job takes the operator's time, and may take the judge's.
+    pub min_lock: i128,
     /// The public random beacon (drand) whose rounds open the seals: the time of its first round, and seconds between rounds.
     pub beacon_genesis: u64,
     pub beacon_period: u64,
@@ -161,8 +164,8 @@ pub enum State {
     Cancelled = 8,
     /// The judge sided with the client, which has its money back.
     Refunded = 9,
-    /// The judge never decided, so they shared.
-    Split = 10,
+    /// The judge never decided, and nobody got the price.
+    Undecided = 10,
 }
 
 /// One job, from its first bid to its end. Its size hardly changes as bids
@@ -243,11 +246,21 @@ pub struct JobTag {
 /// with that box, and a proof that this is the right one
 /// (packages/core/src/seal.ts). With the beacon's public signature for the
 /// round, anyone can then try the box themselves. Nothing on chain can do that,
-/// so it is published, not checked.
+/// so it is kept here for others to check, as hosts, clients and the site do
+/// (packages/sdk/src/audit.ts).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Unreadable {
     pub slot: u32,
+    pub shared: BytesN<32>,
+    pub proof: BytesN<64>,
+}
+
+/// The same as it is kept, with the operator's key at that time, which it is about.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    pub seal_key: BytesN<32>,
     pub shared: BytesN<32>,
     pub proof: BytesN<64>,
 }
@@ -257,10 +270,13 @@ pub enum DataKey {
     Config,
     HostCount,
     JobCount,
-    /// Everything the market owes or keeps. What it has beyond this was just
-    /// paid in from outside, and the operator says what for.
+    /// When the operator and the judge were last set.
+    PeopleSince,
+    /// Everything the market owes or keeps. What it has beyond this came in
+    /// without a call that asked for it.
     Held,
-    /// The part of it that nobody gets: half of each lost deposit, and the fees.
+    /// The part of it that nobody gets: lost deposits, the price of jobs that
+    /// ended undecided, and the fees.
     Sunk,
     Host(u32),
     /// The id of the host with this account.
@@ -268,6 +284,8 @@ pub enum DataKey {
     Job(u32),
     /// A host's sealed bid for a job, or the client's budget (`NOBODY`).
     Sealed(u32, u32),
+    /// Why the operator left a host's bid out.
+    Evidence(u32, u32),
     Paper(u32, Paper),
     /// Money that could not be sent to this address. `collect` tries again.
     Credit(Address),

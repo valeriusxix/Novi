@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { BEACON, CLIENT, isOver, roundTime, score, xlmToStroops, type FullJob, type Job, type Offer } from '@market/core'
+import { checkLeftOut } from '@market/sdk'
 import { bid, me, useAct } from './account.ts'
 import { isLive, jobSteps, market, useJob, useLive, type Step } from './chain.ts'
 import { MARKET } from './config.ts'
@@ -180,11 +181,12 @@ function AsHost({ j, now, slot, hostId, again }: { j: Job; now: number; slot: nu
   if (j.state === 'open') return <Panel title="Your bid is in">{asked}</Panel>
   if (j.bids[slot].tried) return <Panel title="You gave this job up">{asked}</Panel>
   if (j.state === 'working' && won) return <DoTheWork j={j} now={now} again={again} />
-  const title = won ? { delivered: 'You delivered. The client looks at it now', paid: 'You were paid', disputed: 'The client rejected it, and the judge decides', refunded: 'The judge sided with the client', split: 'The price was split' }[j.state as string] : undefined
+  const title = won ? { delivered: 'You delivered. The client looks at it now', paid: 'You were paid', disputed: 'The client rejected it, and the judge decides', refunded: 'The judge sided with the client', undecided: 'The judge did not decide in time' }[j.state as string] : undefined
   const waiting = !isOver(j.state) && j.bids[slot].standby && j.state !== 'delivered' && j.state !== 'disputed'
   return (
     <Panel title={title ?? (waiting ? 'Another host won, and you stand by' : 'Another bid scored better')}>
       {asked}
+      {won && j.state === 'undecided' && <p>Nobody gets the price, and you and the client each lost half a deposit.</p>}
       {won && j.state === 'delivered' && j.dueAt && <p>If the client says nothing by {clock(j.dueAt)}, you are paid all the same.</p>}
     </Panel>
   )
@@ -261,7 +263,7 @@ function AsClient({ j, now, again }: { j: Job; now: number; again: () => void })
       return (
         <Panel title={`Host ${j.winner!.hostId} is at work`}>
           <p>
-            It promised a result by {clock(j.dueAt!)}. If it misses that, you get half of its deposit of {xlm(j.deposit)}, and the next best bid takes over.
+            It promised a result by {clock(j.dueAt!)}. If it misses that, it loses its deposit of {xlm(j.deposit)}, and the next best bid takes over. If nobody stands by, your money comes back.
           </p>
         </Panel>
       )
@@ -271,7 +273,9 @@ function AsClient({ j, now, again }: { j: Job; now: number; again: () => void })
     case 'paid':
       return <Result j={j} title="You approved this result" />
     case 'refunded':
-      return <Panel title="The judge agreed with you"><p>Your money is back, and half of the host’s deposit is yours too.</p></Panel>
+      return <Panel title="The judge agreed with you"><p>Your money is back, and so is your deposit. The host lost its own.</p></Panel>
+    case 'undecided':
+      return <Panel title="The judge did not decide in time"><p>Nobody gets the price, and you and the host each lost half a deposit.</p></Panel>
     case 'no-winner':
     case 'cancelled':
     case 'missed':
@@ -300,7 +304,7 @@ function Look({ j, again }: { j: Job; again: () => void }) {
   const disputed = j.state === 'disputed'
   return (
     <Result j={j} title={disputed ? 'You rejected this result' : 'The result is in'}>
-      <p>{disputed ? `The judge has until ${day(j.dueAt!)}. You can still settle it by approving.` : `Look at it before you decide. If you say nothing by ${clock(j.dueAt!)} on ${day(j.dueAt!)}, it counts as approved.`}</p>
+      <p>{disputed ? `The judge has until ${day(j.dueAt!)}. If there is no verdict by then, nobody gets the ${xlm(j.escrow)} and you and the host each lose half a deposit. You can still settle it by approving.` : `Look at it before you decide. If you say nothing by ${clock(j.dueAt!)} on ${day(j.dueAt!)}, it counts as approved.`}</p>
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -310,7 +314,7 @@ function Look({ j, again }: { j: Job; again: () => void }) {
         <fieldset disabled={busy !== undefined}>
           <Choice label="Your rating of the host" options={[1, 2, 3, 4, 5].map((n) => [n, count(n, 'star')])} value={stars} set={setStars} />
           {reason !== undefined && (
-            <Field label="What is wrong with it" hint={`Only the judge reads this. You put up ${xlm(j.deposit)}, and lose it if the judge sides with the host`}>
+            <Field label="What is wrong with it" hint={`Only the judge reads this. You put up ${xlm(j.deposit)}, and lose it if the judge sides with the host. With no verdict in a week, nobody gets the price`}>
               <textarea rows={3} maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)} />
             </Field>
           )}
@@ -346,6 +350,15 @@ function Boxes({ j }: { j: Job }) {
     () => 60_000,
     `${j.id}/${j.bids.length}`,
   )
+  // The operator has to show why it left a bid out. Try that here, so that nobody has to take its word.
+  const out = j.bids.filter((b) => b.unreadable).length
+  const { data: leftOut, failed: untried } = useLive(async () => new Map((await checkLeftOut(market, j, BEACON)).map((l) => [l.hostId, l.fair])), () => 600_000, `${j.id}/${out}`)
+  const whyOut = (hostId: number) => {
+    if (untried) return 'Left out by the operator. The reason could not be checked just now'
+    if (!leftOut?.has(hostId)) return 'Left out by the operator. Checking the reason…'
+    const fair = leftOut.get(hostId)
+    return fair === undefined ? 'Left out by the operator, and too long ago to check why' : fair ? 'Left out: this page tried it too, and it does not open' : 'Left out, but this page can open it. The operator broke the rules'
+  }
   const row = (who: number, name: string, phase: 'dark' | 'full' | 'gone', note: string, commitment: Uint8Array) => {
     const box = boxes?.get(who)
     return (
@@ -366,14 +379,14 @@ function Boxes({ j }: { j: Job }) {
       {row(CLIENT, 'The budget', j.budget === undefined ? 'dark' : 'full', j.budget === undefined ? 'Sealed' : `Opened: ${xlm(j.budget)}`, j.terms.budget)}
       {j.bids.map((b, i) => {
         const won = i === j.winner?.slot
-        const note = b.unreadable ? 'Left out: it could not be opened, and the evidence is on chain' : b.tried ? 'Won, and let the job down' : won ? `Won: ${xlm(j.winner!.price)} in ${span(j.winner!.time)}` : j.state === 'open' ? 'Sealed' : 'Did not win, so its numbers are never shown'
+        const note = b.unreadable ? whyOut(b.hostId) : b.tried ? 'Won, and let the job down' : won ? `Won: ${xlm(j.winner!.price)} in ${span(j.winner!.time)}` : j.state === 'open' ? 'Sealed' : 'Did not win, so its numbers are never shown'
         return row(b.hostId, `Host ${b.hostId}`, b.unreadable || b.tried ? 'gone' : won ? 'full' : 'dark', note, b.commitment)
       })}
     </ul>
   )
 }
 
-const ENDS = ['', '', '', '', '', 'The host is paid', 'It ends without a winner', 'It ends, as nobody else stood by', 'It is called off', 'The judge gives the client its money back', 'The price is split, as there was no verdict']
+const ENDS = ['', '', '', '', '', 'The host is paid', 'It ends without a winner', 'It ends, as nobody else stood by', 'It is called off', 'The judge gives the client its money back', 'It ends without a verdict, and nobody gets the price']
 const SAY: Record<string, (s: Step) => string> = {
   job_posted: (s) => `The job is posted, with ${xlm(s.data.lock as bigint)} in escrow`,
   bid_sealed: (s) => `Host ${s.hostId} sends a sealed bid`,

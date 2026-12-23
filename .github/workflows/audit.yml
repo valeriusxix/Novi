@@ -1,0 +1,39 @@
+name: Dependencies
+
+# Looks for known holes in everything this repository is built from: on every push, and once a
+# week, as most of them are found in code that has not changed.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm audit
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      # Where one is known and cannot be updated away, .cargo/audit.toml next to it says why.
+      - name: cargo audit
+        if: always()
+        run: |
+          failed=0
+          for lock in $(git ls-files '*Cargo.lock'); do
+            echo "::group::$lock"
+            (cd "$(dirname "$lock")" && cargo audit) || failed=1
+            echo '::endgroup::'
+          done
+          exit $failed

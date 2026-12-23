@@ -43,14 +43,27 @@ export function envFlag(name: string, fallback: boolean): boolean {
   throw new Error(`${name} must be true or false, got "${v}"`)
 }
 
+/** Whether an address is on this machine, where nobody is in between. */
+const isLoopback = (url: URL) => ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+
+/**
+ * An address of a server we rely on. Without encryption, whoever is in between
+ * could answer in its place, so plain http is only for this machine.
+ */
+export function serverUrl(address: string): string {
+  const url = new URL(address)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback(url))) throw new Error(`${address} has to start with https:// (http:// is only for this machine)`)
+  return address.replace(/\/+$/, '')
+}
+
 /** Stellar testnet, the only network this build runs on, or a stand-in for it on this machine (tools/localnet). */
 export const TESTNET = {
   id: 'testnet' as const,
   passphrase: Networks.TESTNET,
-  rpcUrl: envOr('MARKET_RPC_URL', 'https://soroban-testnet.stellar.org'),
-  friendbotUrl: envOr('MARKET_FRIENDBOT_URL', 'https://friendbot.stellar.org'),
+  rpcUrl: serverUrl(envOr('MARKET_RPC_URL', 'https://soroban-testnet.stellar.org')),
+  friendbotUrl: serverUrl(envOr('MARKET_FRIENDBOT_URL', 'https://friendbot.stellar.org')),
   /** Only asked how long ledgers take, by the x402 library. */
-  horizonUrl: envOr('MARKET_HORIZON_URL', 'https://horizon-testnet.stellar.org'),
+  horizonUrl: serverUrl(envOr('MARKET_HORIZON_URL', 'https://horizon-testnet.stellar.org')),
   explorer: 'https://stellar.expert/explorer/testnet',
 }
 
@@ -80,7 +93,7 @@ export function stroopsToXlm(stroops: bigint): string {
 }
 
 /** Explorers know nothing of a network on this machine. */
-const isLocal = /^http:\/\/(127\.0\.0\.1|localhost)\b/.test(TESTNET.rpcUrl)
+const isLocal = isLoopback(new URL(TESTNET.rpcUrl))
 // Libraries that make their own connections go by this. It stays off for every other address.
 if (isLocal) Config.setAllowHttp(true)
 

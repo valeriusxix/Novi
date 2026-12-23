@@ -36,6 +36,6 @@ describe('limits per client', () => {
     expect(proxied('1.2.3.4')).toBe('1.2.3.4')
     expect(proxied('9.9.9.9, 1.2.3.4')).toBe('1.2.3.4') // the first entry came with the request
     expect(proxied('not an address')).toBeUndefined()
-    expect(clientAddress(from('10.0.0.1'), 'cf-connecting-ip')).toBeUndefined() // the header is missing: no limit, rather than one for everybody
+    expect(clientAddress(from('10.0.0.1'), 'cf-connecting-ip')).toBeUndefined() // the header is missing
   })
 })

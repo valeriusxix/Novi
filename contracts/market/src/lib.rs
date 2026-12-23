@@ -15,8 +15,8 @@
 //!    rating, and time. The contract checks the proof, so the operator cannot
 //!    favour a host, and the losing bids are never shown.
 //! 4. `deliver`: the winner hands in its result before the time it promised is
-//!    up. If it does not, anyone may call `expire`: it loses its deposit, half
-//!    to the client and half to nobody, and the job goes to the next best bid.
+//!    up. If it does not, anyone may call `expire`: it loses its deposit, and
+//!    the job goes to the next best bid.
 //! 5. `approve`: the client is content, the host is paid and rated. A client
 //!    that says nothing in time has approved (`settle`). One that is not
 //!    content puts up a deposit of its own and calls `reject`, and the judge
@@ -25,15 +25,19 @@
 //! No step can hold the money for ever: wherever somebody has to act, there is
 //! a time after which anyone may move the job on.
 //!
-//! The market also takes money that was simply sent to it, which is how x402
-//! payments arrive. The operator then says what it was for (`post_paid`,
-//! `top_up_paid`) or sends it back (`refund_paid`), and can never claim more
-//! than came in.
+//! Money that somebody loses goes to nobody, and never to the other side. If a
+//! client had a share of a lost deposit, it would pay to post jobs that cannot
+//! be done; if a dispute without a verdict gave either side something back, it
+//! would pay to start one.
+//!
+//! `post_paid` and `bid_paid` are for x402. There the money comes as a transfer
+//! that its owner signed by itself, and it is made and put to use in one call:
+//! either both happen or neither does.
 #![no_std]
 
 use soroban_sdk::{
     assert_with_error, contract, contractimpl, crypto::bn254::Fr, panic_with_error, symbol_short, token::TokenClient, xdr::ToXdr,
-    Address, Bytes, BytesN, Env, String, Vec,
+    Address, Bytes, BytesN, Env, IntoVal, String, Val, Vec,
 };
 
 mod events;
@@ -70,8 +74,8 @@ pub const WORK: core::ops::RangeInclusive<u32> = 10..=604_800;
 pub const OPENING_DELAY: u64 = 6;
 /// Seconds the operator has to award a job. After that anyone may call it off.
 pub const AWARD_WITHIN: u64 = 3_600;
-/// Seconds the judge has. After that client and host share.
-pub const JUDGE_WITHIN: u64 = 3 * DAY;
+/// Seconds the judge has, who may be a person. After that nobody gets the price (`close`).
+pub const JUDGE_WITHIN: u64 = 7 * DAY;
 /// A host may give a job back within a tenth of its time, and at least this many seconds.
 pub const HAND_BACK_WITHIN: u64 = 60;
 
@@ -84,6 +88,8 @@ pub const FIRST_WEIGHT: i128 = 2;
 pub const STAR: i128 = 200;
 /// Letting a job down counts as this many jobs with no stars at all.
 pub const MISS_WEIGHT: i128 = 2;
+/// A job that was still in dispute when the judge's time was up counts as one with this many stars.
+pub const UNDECIDED_STARS: i128 = 2;
 pub const STRIKES: u32 = 3;
 pub const SUSPENDED_FOR: u64 = 30 * DAY;
 
@@ -93,8 +99,10 @@ pub struct Market;
 #[contractimpl]
 impl Market {
     pub fn __constructor(env: &Env, config: Config) {
-        assert_with_error!(env, config.fee_bps <= 1_000 && config.rating_unit > 0 && config.beacon_period > 0, Error::InvalidConfig);
+        let fits = config.fee_bps <= 1_000 && config.rating_unit > 0 && config.beacon_period > 0 && config.min_lock >= DEPOSIT_PART;
+        assert_with_error!(env, fits, Error::InvalidConfig);
         env.storage().instance().set(&DataKey::Config, &config);
+        env.storage().instance().set(&DataKey::PeopleSince, &env.ledger().timestamp());
     }
 
     pub fn config(env: &Env) -> Config {
@@ -113,6 +121,23 @@ impl Market {
         config.judge = judge;
         config.judge_key = judge_key;
         env.storage().instance().set(&DataKey::Config, &config);
+        env.storage().instance().set(&DataKey::PeopleSince, &env.ledger().timestamp());
+        PeopleChanged { operator: config.operator, seal_key: config.seal_key, judge: config.judge, judge_key: config.judge_key }.publish(env);
+    }
+
+    /// When the operator, the judge and their keys were last set. What was
+    /// sealed before that was sealed for other keys.
+    pub fn people_since(env: &Env) -> u64 {
+        env.storage().instance().get(&DataKey::PeopleSince).unwrap()
+    }
+
+    /// Hand the market to another admin, for example an account with several signers. Auth: admin.
+    pub fn set_admin(env: &Env, admin: Address) {
+        let mut config = Self::config(env);
+        config.admin.require_auth();
+        config.admin = admin.clone();
+        env.storage().instance().set(&DataKey::Config, &config);
+        AdminChanged { admin }.publish(env);
     }
 
     // ── Hosts ────────────────────────────────────────────────────────────────
@@ -170,14 +195,6 @@ impl Market {
         Self::add_balance(env, host_id, amount);
     }
 
-    /// The same with money that was already sent here. Auth: operator.
-    pub fn top_up_paid(env: &Env, host_id: u32, amount: i128) {
-        Self::config(env).operator.require_auth();
-        assert_with_error!(env, amount > 0, Error::InvalidAmount);
-        claim_paid_in(env, amount);
-        Self::add_balance(env, host_id, amount);
-    }
-
     fn add_balance(env: &Env, host_id: u32, amount: i128) {
         let mut host = Self::host(env, host_id);
         host.balance += amount;
@@ -225,18 +242,24 @@ impl Market {
         Self::open(env, client, terms, sealed_budget, sealed_job)
     }
 
-    /// The same with money that was already sent here for it. Auth: operator.
+    /// The same over x402: the client signed the transfer by itself, and not as
+    /// a part of this call. So the money has to move before the client's own
+    /// signature is asked for. Auth: client, and with it the terms are its own.
     pub fn post_paid(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes, sealed_job: Bytes) -> u32 {
-        Self::config(env).operator.require_auth();
-        claim_paid_in(env, terms.lock);
+        take_in(env, &client, terms.lock);
+        client.require_auth();
         Self::open(env, client, terms, sealed_budget, sealed_job)
     }
 
-    /// Send money back that was sent here for something that could not be done. Auth: operator.
+    /// Send back money that is here without a call that asked for it: a plain
+    /// transfer, by mistake or because somebody took the transfer out of an
+    /// x402 request and sent it alone. Whose it is can only be seen from
+    /// outside. What the market owes or keeps cannot be touched. Auth: admin.
     pub fn refund_paid(env: &Env, to: Address, amount: i128) {
-        Self::config(env).operator.require_auth();
-        claim_paid_in(env, amount);
-        pay_out(env, &to, amount);
+        Self::config(env).admin.require_auth();
+        let stray = token(env).balance(&env.current_contract_address()) - total(env, &DataKey::Held);
+        assert_with_error!(env, amount > 0 && amount <= stray, Error::NotPaidIn);
+        token(env).transfer(&env.current_contract_address(), &to, &amount);
     }
 
     fn open(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes, sealed_job: Bytes) -> u32 {
@@ -245,7 +268,9 @@ impl Market {
         let now = env.ledger().timestamp();
         let times_fit = WINDOW.contains(&terms.closes_at.saturating_sub(now)) && WORK.contains(&terms.max_time) && WORK.contains(&terms.review_time);
         assert_with_error!(env, weights_add_up && times_fit && terms.summary.len() <= MAX_SUMMARY, Error::InvalidTerms);
-        assert_with_error!(env, terms.lock >= DEPOSIT_PART && terms.lock <= u64::MAX as i128, Error::InvalidAmount);
+        // The least a job locks is what it costs to take up everybody's time.
+        let config = Self::config(env);
+        assert_with_error!(env, terms.lock >= config.min_lock && terms.lock <= u64::MAX as i128, Error::InvalidAmount);
         assert_with_error!(env, sealed_budget.len() == BOX_BYTES && fits_proof(&terms.budget), Error::InvalidTerms);
 
         let id = Self::job_count(env);
@@ -265,7 +290,7 @@ impl Market {
             state: State::Open,
             client,
             opened_at: now,
-            round: round_at(&Self::config(env), terms.closes_at + OPENING_DELAY),
+            round: round_at(&config, terms.closes_at + OPENING_DELAY),
             deposit: terms.lock / DEPOSIT_PART,
             escrow: terms.lock,
             terms,
@@ -296,9 +321,24 @@ impl Market {
     /// out of its account. With `standby` it stays locked until there is a
     /// result, and the job can still go to this host if the winner lets it down.
     pub fn bid(env: &Env, job: u32, host_id: u32, commitment: BytesN<32>, sealed: Bytes, standby: bool) {
-        let mut j = Self::job(env, job);
-        let mut host = Self::host(env, host_id);
+        let host = Self::host(env, host_id);
         host.account.require_auth();
+        Self::take_bid(env, job, host, commitment, sealed, standby);
+    }
+
+    /// The same over x402, with `paid` from the host's account added to its
+    /// balance first. As in `post_paid`, that transfer was signed by itself.
+    pub fn bid_paid(env: &Env, job: u32, host_id: u32, commitment: BytesN<32>, sealed: Bytes, standby: bool, paid: i128) {
+        let mut host = Self::host(env, host_id);
+        take_in(env, &host.account, paid);
+        host.account.require_auth();
+        host.balance += paid;
+        Self::take_bid(env, job, host, commitment, sealed, standby);
+    }
+
+    fn take_bid(env: &Env, job: u32, mut host: Host, commitment: BytesN<32>, sealed: Bytes, standby: bool) {
+        let host_id = host.id;
+        let mut j = Self::job(env, job);
         let now = env.ledger().timestamp();
         assert_with_error!(env, j.state == State::Open && now < j.terms.closes_at, Error::BiddingClosed);
         assert_with_error!(env, now >= host.suspended_until, Error::Suspended);
@@ -340,7 +380,8 @@ impl Market {
     /// full job, sealed for the winner, who can check it against `terms.details`.
     #[allow(clippy::too_many_arguments)]
     pub fn award(env: &Env, job: u32, winner: u32, price: u64, time: u32, budget: u64, unreadable: Vec<Unreadable>, proof: BytesN<256>, handover: Bytes) {
-        Self::config(env).operator.require_auth();
+        let Config { operator, seal_key, .. } = Self::config(env);
+        operator.require_auth();
         let mut j = Self::job(env, job);
         let now = env.ledger().timestamp();
         assert_with_error!(env, j.state == State::Open || j.state == State::Rematch, Error::WrongState);
@@ -350,7 +391,11 @@ impl Market {
             let bit = 1u32.checked_shl(u.slot).unwrap_or(0);
             assert_with_error!(env, j.state == State::Open && u.slot < j.bids && j.unreadable & bit == 0, Error::InvalidOutcome);
             j.unreadable |= bit;
-            BidUnreadable { job, host_id: j.hosts.get_unchecked(u.slot), shared: u.shared, proof: u.proof }.publish(env);
+            let host_id = j.hosts.get_unchecked(u.slot);
+            // Kept next to the box, for as long: whoever has the box can check the evidence.
+            let evidence = Evidence { seal_key: seal_key.clone(), shared: u.shared.clone(), proof: u.proof.clone() };
+            keep(env, &j, &DataKey::Evidence(job, host_id), &evidence);
+            BidUnreadable { job, host_id, shared: u.shared, proof: u.proof }.publish(env);
         }
         j.budget = budget;
         j.winner = winner;
@@ -520,15 +565,14 @@ impl Market {
         ResultRejected { job, host_id: j.hosts.get_unchecked(j.winner) }.publish(env);
     }
 
-    /// Decide a dispute. Whoever was wrong loses a deposit, half to the other and half to nobody. Auth: judge.
+    /// Decide a dispute. Whoever was wrong loses its deposit. Auth: judge.
     pub fn judge(env: &Env, job: u32, pay_host: bool) {
         Self::config(env).judge.require_auth();
         let mut j = Self::job(env, job);
         assert_with_error!(env, j.state == State::Disputed, Error::WrongState);
         let mut host = Self::winner(env, &j);
         if pay_host {
-            pay_out(env, &host.account, j.deposit / 2);
-            sink(env, j.deposit - j.deposit / 2);
+            sink(env, j.deposit);
             Self::pay_host(env, &mut j, host, 0);
         } else {
             pay_out(env, &j.client, j.deposit);
@@ -537,20 +581,26 @@ impl Market {
         }
     }
 
-    /// The judge has not decided in time: the price is shared, and both have their deposits back. Anyone may call this.
-    pub fn split(env: &Env, job: u32) {
+    /// The judge has not decided in time. Nobody gets the price, each side loses
+    /// half of its deposit, and the host is rated as if it had two stars. Anyone may call this.
+    ///
+    /// So neither side gains by letting it come to this: rejecting good work
+    /// saves the client nothing, and bad work brings the host nothing. The
+    /// client can still approve until then.
+    pub fn close(env: &Env, job: u32) {
         let mut j = Self::job(env, job);
         assert_with_error!(env, j.state == State::Disputed, Error::WrongState);
         assert_with_error!(env, env.ledger().timestamp() > j.due_at, Error::TooEarly);
+        let back = j.deposit / 2;
         let mut host = Self::winner(env, &j);
         host.locked -= j.deposit;
-        host.balance += j.deposit;
+        host.balance += back;
+        rate(env, &mut host, j.price as i128, UNDECIDED_STARS * STAR, 1);
         save_host(env, &host);
-        let half = j.escrow / 2;
-        j.escrow -= half;
-        pay_out(env, &host.account, half);
-        pay_out(env, &j.client, j.deposit);
-        Self::end(env, &mut j, State::Split, half, 0);
+        pay_out(env, &j.client, back);
+        sink(env, 2 * (j.deposit - back) + j.escrow);
+        j.escrow = 0;
+        Self::end(env, &mut j, State::Undecided, 0, 0);
     }
 
     /// Send somebody the money that could not be sent to them before, for
@@ -589,6 +639,11 @@ impl Market {
     /// A host's sealed bid, or the client's sealed budget (`NOBODY`), while it is kept.
     pub fn sealed(env: &Env, job: u32, host_id: u32) -> Option<Bytes> {
         env.storage().temporary().get(&DataKey::Sealed(job, host_id))
+    }
+
+    /// Why the operator left this host's bid out of a job, while it is kept. `None` if it did not.
+    pub fn evidence(env: &Env, job: u32, host_id: u32) -> Option<Evidence> {
+        env.storage().temporary().get(&DataKey::Evidence(job, host_id))
     }
 
     /// What one party of a job handed another, while it is kept.
@@ -644,8 +699,7 @@ impl Market {
         // In full, however little it asked: or who bids next to nothing could let everyone down for free.
         rate(env, host, i128::MAX, 0, MISS_WEIGHT);
         save_host(env, host);
-        pay_out(env, &j.client, j.deposit / 2);
-        sink(env, j.deposit - j.deposit / 2);
+        sink(env, j.deposit);
     }
 
     /// Pay the host from the escrow and give it its deposit back. This ends the job.
@@ -727,13 +781,6 @@ fn take_in(env: &Env, from: &Address, amount: i128) {
     }
 }
 
-/// Claim money that came in without the market having asked for it.
-fn claim_paid_in(env: &Env, amount: i128) {
-    let there = token(env).balance(&env.current_contract_address()) - total(env, &DataKey::Held);
-    assert_with_error!(env, amount >= 0 && amount <= there, Error::NotPaidIn);
-    add_to(env, &DataKey::Held, amount);
-}
-
 /// Send money. If the other side does not take it, it is kept for them, so
 /// that nobody can hold up a job by refusing their own money.
 fn pay_out(env: &Env, to: &Address, amount: i128) {
@@ -770,11 +817,11 @@ fn save_job(env: &Env, job: &Job) {
 }
 
 /// Keep something for as long as its job can need it: until the judge would have decided, and a day longer.
-fn keep(env: &Env, job: &Job, key: &DataKey, bytes: &Bytes) {
+fn keep(env: &Env, job: &Job, key: &DataKey, what: &impl IntoVal<Env, Val>) {
     let t = &job.terms;
     let seconds = (t.closes_at - job.opened_at) + t.max_time as u64 + t.review_time as u64 + JUDGE_WITHIN + DAY;
     let ledgers = ((seconds / 5) as u32).min(env.storage().max_ttl());
-    env.storage().temporary().set(key, bytes);
+    env.storage().temporary().set(key, what);
     env.storage().temporary().extend_ttl(key, ledgers, ledgers);
 }
 

@@ -4,15 +4,17 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/judge.ts"
+    ".": "./src/index.ts"
   },
   "description": "A judge for jobs whose result can be checked by doing the work again",
   "scripts": {
+    "start": "node --import tsx src/main.ts",
     "test": "vitest run"
   },
   "dependencies": {
     "@market/core": "0.1.0",
     "@market/runner": "0.1.0",
+    "@noble/hashes": "^2.0.0",
     "@stellar/stellar-sdk": "^17.5.0"
   }
 }

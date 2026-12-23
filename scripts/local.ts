@@ -13,7 +13,7 @@ import { rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { LocalBeacon } from '@market/core'
-import { ROOT, start, startScript, stopAll, until } from './lib/processes.ts'
+import { ROOT, start, startMarket, startScript, stopAll, until } from './lib/processes.ts'
 
 const RPC_PORT = 8000
 
@@ -40,13 +40,12 @@ Object.assign(process.env, {
   MARKET_BEACON: JSON.stringify(beacon.info([`http://127.0.0.1:${(beaconServer.address() as AddressInfo).port}`])),
   MARKET_STATE: 'local',
   MARKET_HORIZON_URL: `http://127.0.0.1:${RPC_PORT}`,
-  MARKET_STATE_DIR: 'none',
-  MARKET_E2E_WINDOW: '15',
+  MARKET_E2E_WINDOW: '20',
   MARKET_E2E_FUND: 'plain', // the private pool is on testnet
 })
 rmSync(`${ROOT}.market/local.json`, { force: true }) // the network starts empty
 // Read only now, because it goes by the settings above.
-const { load, serverSettings } = await import('./lib/state.ts')
+const { load, settingsOf } = await import('./lib/state.ts')
 
 const run = (name: string, file: string) =>
   new Promise<void>((resolve, reject) => startScript(name, file).on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${name} failed`)))))
@@ -63,10 +62,10 @@ try {
   await until('the local network', () => fetch(process.env.MARKET_RPC_URL!).then((r) => r.ok))
   await run('setup', 'scripts/setup.ts')
   if (process.argv.includes('--site')) {
-    const settings = serverSettings(load())
-    startScript('server', 'apps/operator/src/serve.ts', { ...settings, PORT: '8787' })
+    const settings = settingsOf(load())
+    startMarket(settings, 8787)
     start('site', [process.execPath, 'node_modules/vite/bin/vite.js', 'apps/site'], {
-      VITE_MARKET_CONTRACT: settings.MARKET_CONTRACT,
+      VITE_MARKET_CONTRACT: settings.operator.MARKET_CONTRACT,
       VITE_MARKET_OPERATOR_URL: 'http://127.0.0.1:8787',
       VITE_MARKET_RPC_URL: process.env.MARKET_RPC_URL!,
       VITE_MARKET_FRIENDBOT_URL: process.env.MARKET_FRIENDBOT_URL!,

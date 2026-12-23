@@ -1,12 +1,21 @@
 name: Go live
 
 # Puts the public testnet demo online on Railway: a new market with its operator, a
-# stand-in judge and five demo hosts.
+# stand-in judge and five demo hosts, as three services that each have their own keys.
 # Needs one repository secret, RAILWAY_TOKEN: a project token of a Railway project whose only
-# service deploys this repository. Every run makes a new market with new keys, so afterwards the
-# site has to be pointed at it (the last lines of the log say how).
+# service deploys this repository (the other two are added here). Every run makes a new market with
+# new keys, so afterwards the site has to be pointed at it (the last lines of the log say how).
+#
+# The admin of the market can replace its operator and its judge. That is the one key that is not
+# made here, so that it is neither lost with this run nor on any server: give the address of a
+# Stellar account whose secret only you have.
 on:
   workflow_dispatch:
+    inputs:
+      admin:
+        description: Address of your own Stellar testnet account, which becomes the market's admin (G..., never the secret S...)
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -32,12 +41,17 @@ jobs:
         with:
           workspaces: contracts
       - run: npm ci
-      - name: Check that there is a token
+      - name: Check that there is a token, and an address
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-        run: '[ -n "$RAILWAY_TOKEN" ] || { echo "::error::Add the RAILWAY_TOKEN repository secret first."; exit 1; }'
+          MARKET_ADMIN: ${{ inputs.admin }}
+        run: |
+          [ -n "$RAILWAY_TOKEN" ] || { echo "::error::Add the RAILWAY_TOKEN repository secret first."; exit 1; }
+          [[ "$MARKET_ADMIN" =~ ^G[A-Z2-7]{55}$ ]] || { echo "::error::The admin has to be the address of an account, which starts with a G."; exit 1; }
       - run: npm run build:contracts
       - run: npm run testnet:setup
+        env:
+          MARKET_ADMIN: ${{ inputs.admin }}
       - name: Give the market to Railway, and start it
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}

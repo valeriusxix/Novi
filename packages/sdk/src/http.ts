@@ -1,5 +1,5 @@
 import type { Keypair } from '@stellar/stellar-sdk'
-import { SponsoredCaller, type SentTx, type SignedCall } from '@market/core'
+import { KeyCaller, refusal, serverUrl, SponsoredCaller, TxUnknownError, type Caller, type SentTx, type SignedCall } from '@market/core'
 
 /** Talking to a market's operator over HTTP. Nothing here is needed to use the market: the operator only pays fees and takes x402. */
 
@@ -12,8 +12,6 @@ export class OperatorError extends Error {
   }
 }
 
-export const operatorUrl = (url: string) => url.replace(/\/+$/, '')
-
 /** Read an answer, or throw what the operator says is wrong. */
 export async function readAnswer(res: Response): Promise<Record<string, unknown>> {
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
@@ -21,10 +19,19 @@ export async function readAnswer(res: Response): Promise<Record<string, unknown>
   return data
 }
 
-/** Has the operator send an account's calls and pay the fees. The account signs each call, so the operator cannot change it. */
-export function sponsoredBy(operator: string, key: Keypair, fetchImpl: typeof fetch = (...a) => fetch(...a)): SponsoredCaller {
-  return new SponsoredCaller(key, async (call: SignedCall): Promise<SentTx> => {
-    const res = await fetchImpl(`${operatorUrl(operator)}/calls`, {
+/**
+ * Has the operator send an account's calls and pay the fees. The account signs
+ * each call, so the operator cannot change it.
+ *
+ * If the operator has no room for it, the account sends the call itself, if it
+ * has the money for that. Somebody who keeps the operator busy must not be able
+ * to make a host miss its deadline.
+ */
+export function sponsoredBy(operator: string, key: Keypair, fetchImpl: typeof fetch = (...a) => fetch(...a)): Caller {
+  const url = serverUrl(operator)
+  const own = new KeyCaller(key)
+  const sponsored = new SponsoredCaller(key, async (call: SignedCall): Promise<SentTx> => {
+    const res = await fetchImpl(`${url}/calls`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(call),
@@ -33,4 +40,18 @@ export function sponsoredBy(operator: string, key: Keypair, fetchImpl: typeof fe
     const { hash, returnValue, ledger } = await readAnswer(res)
     return { hash: String(hash), returnValue, ledger: typeof ledger === 'number' ? ledger : undefined }
   })
+  return {
+    address: key.publicKey(),
+    call: async (server, contractId, call) => {
+      try {
+        return await sponsored.call(server, contractId, call)
+      } catch (full) {
+        if (!(full instanceof OperatorError) || (full.status !== 429 && full.status !== 503)) throw full
+        return own.call(server, contractId, call).catch((e: unknown) => {
+          // What the market said, or that nobody knows yet, is worth more than that there was no room.
+          throw refusal(e) || e instanceof TxUnknownError ? e : full
+        })
+      }
+    },
+  }
 }

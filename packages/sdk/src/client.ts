@@ -14,6 +14,7 @@ import {
   sealJob,
   sealKeyFrom,
   sealOffer,
+  stroopsToXlm,
   workProblem,
   type BeaconInfo,
   type Caller,
@@ -26,6 +27,7 @@ import {
   type Weights,
   type Work,
 } from '@market/core'
+import { checkLeftOut, type LeftOut } from './audit.ts'
 import { summarize } from './summary.ts'
 
 /** Seconds between the end of bidding and the moment the seals open, as in the contract. */
@@ -38,7 +40,7 @@ export interface Posting {
   summary?: string
   /** The most the client pays. Nobody can see it until bidding is over. */
   budget: bigint
-  /** What goes into escrow, for all to see. Default: a round number above the budget. */
+  /** What goes into escrow, for all to see. Default: a round number above the budget, and no less than the market's minimum. */
   lock?: bigint
   /** What counts for how much. Default: price 50, rating 30, time 20. */
   weights?: Weights
@@ -70,6 +72,12 @@ export interface PostedJob {
 /** A round number above the budget: 1, 2 or 5 with zeros, and with a fifth to spare. Anyone can see it, so it should not give the budget away. */
 export function roundLock(budget: bigint): bigint {
   for (let step = 10n; ; step *= 10n) for (const n of [1n, 2n, 5n]) if (n * step * 5n >= budget * 6n) return n * step
+}
+
+/** What a job with this budget locks, unless its client says otherwise. */
+export const lockFor = (budget: bigint, minLock: bigint): bigint => {
+  const lock = roundLock(budget)
+  return lock > minLock ? lock : minLock
 }
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -107,9 +115,10 @@ export class MarketClient {
     const problem = workProblem(p.work)
     if (problem) throw new Error(problem)
     if (p.budget <= 0n) throw new Error('the budget must be more than nothing')
-    const lock = p.lock ?? roundLock(p.budget)
+    const { sealKey, minLock } = await this.market.config(true)
+    const lock = p.lock ?? lockFor(p.budget, minLock)
     if (lock < p.budget) throw new Error('the lock must cover the budget')
-    const { sealKey } = await this.market.config()
+    if (lock < minLock) throw new Error(`the lock must be at least ${stroopsToXlm(minLock)} XLM in this market`)
     const full: FullJob = { work: p.work, salt: Buffer.from(randomBytes(32)).toString('hex') }
     const details = detailsHash(full)
     const me = this.key.publicKey()
@@ -169,6 +178,11 @@ export class MarketClient {
     return letter && openResult(letter, this.market.tag(job.id), this.replyKey(job.terms.details))
   }
 
+  /** The bids that the operator left out of a job, and whether it had a reason (see audit.ts). */
+  leftOut(job: Job): Promise<LeftOut[]> {
+    return checkLeftOut(this.market, job, this.beacon)
+  }
+
   /** Pay the host, and give it one to five stars. */
   approve(id: number, stars: number): Promise<SentTx> {
     return this.market.send(this.caller, calls.approve(id, stars))
@@ -176,9 +190,9 @@ export class MarketClient {
 
   /** Send the result to the judge. This puts up a deposit, which is lost if the judge sides with the host. */
   async reject(job: Job, reason: string, full: FullJob): Promise<SentTx> {
-    const { judgeKey } = await this.market.config()
+    const { judgeKey } = await this.market.config(true) // the judge can only read what is sealed for the key it has now
     const replySecret = this.replyKey(job.terms.details).secret.toString(16)
-    return this.market.send(this.caller, calls.reject(job.id, sealComplaint({ reason, job: full, replySecret }, this.market.tag(job.id), judgeKey)))
+    return this.market.send(this.caller, calls.reject(job, sealComplaint({ reason, job: full, replySecret }, this.market.tag(job.id), judgeKey)))
   }
 
   /** Call off a job that nobody has bid on. */

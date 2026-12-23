@@ -39,6 +39,16 @@ describe('letters', () => {
     expect(openComplaint(sealComplaint(complaint, tag, judge.publicKey), tag, host)).toBeUndefined()
   })
 
+  it('a complaint that is not one does not open either', () => {
+    const letter = (text: string) => openComplaint(sealLetter(text, `complaint ${Buffer.from(tag).toString('hex')}`, judge.publicKey), tag, judge)
+    const good = { reason: '', job, replySecret: '1' }
+    expect(letter(JSON.stringify(good))).toEqual(good)
+    for (const bad of [null, 5, 'x', [], {}, { ...good, reason: undefined }, { ...good, replySecret: 1 }, { ...good, job: null }, { ...good, job: {} }, { ...good, job: { ...job, salt: ['ab'.repeat(32)] } }, { ...good, job: { ...job, work: { kind: 'primes' } } }]) {
+      expect(letter(JSON.stringify(bad)), JSON.stringify(bad)).toBeUndefined()
+    }
+    expect(letter('{')).toBeUndefined()
+  })
+
   it('a job that makes no sense does not open', () => {
     const bad = { ...job, work: { kind: 'primes', n: 1 } } as FullJob
     expect(openJob(sealJob(bad, 'G', operator.publicKey), 'G', detailsHash(bad), operator)).toBeUndefined()

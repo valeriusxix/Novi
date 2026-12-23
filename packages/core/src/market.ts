@@ -1,9 +1,9 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { Address, hash, nativeToScVal, rpc, xdr } from '@stellar/stellar-sdk'
-import { TESTNET } from './network.ts'
+import { TESTNET, XLM_SAC_TESTNET } from './network.ts'
 import type { Weights } from './score.ts'
-import { CLIENT, utf8, concat, type SealedOffer } from './seal.ts'
-import { simulateCall, type Caller, type SentTx, type TxRef } from './soroban.ts'
+import { CLIENT, utf8, concat, type Evidence, type SealedOffer } from './seal.ts'
+import { simulateCall, type Call, type Caller, type SentTx } from './soroban.ts'
 
 /** The market contract (contracts/market), read and called from TypeScript. */
 
@@ -19,6 +19,8 @@ export interface MarketConfig {
   feeBps: number
   /** A job of this price counts in full towards a rating. */
   ratingUnit: bigint
+  /** The least a job locks. */
+  minLock: bigint
   beaconGenesis: number
   beaconPeriod: number
 }
@@ -68,7 +70,7 @@ export interface Terms {
 }
 
 /** In the contract's order. From `paid` on, the job is over. */
-export const JOB_STATES = ['open', 'working', 'delivered', 'disputed', 'rematch', 'paid', 'no-winner', 'missed', 'cancelled', 'refunded', 'split'] as const
+export const JOB_STATES = ['open', 'working', 'delivered', 'disputed', 'rematch', 'paid', 'no-winner', 'missed', 'cancelled', 'refunded', 'undecided'] as const
 export type JobState = (typeof JOB_STATES)[number]
 export const isOver = (state: JobState) => JOB_STATES.indexOf(state) >= JOB_STATES.indexOf('paid')
 
@@ -113,6 +115,9 @@ export interface Job {
 export const PAPERS = ['job', 'handover', 'result', 'complaint'] as const
 export type Paper = (typeof PAPERS)[number]
 
+/** Seconds the judge has to decide a dispute, as in the contract. */
+export const JUDGE_WITHIN = 7 * 86_400
+
 const NOBODY = CLIENT
 
 const bytes = (v: unknown) => new Uint8Array(v as Uint8Array)
@@ -129,6 +134,7 @@ function readConfig(v: Raw): MarketConfig {
     judgeKey: bytes(v.judge_key),
     feeBps: Number(v.fee_bps),
     ratingUnit: big(v.rating_unit),
+    minLock: big(v.min_lock),
     beaconGenesis: Number(v.beacon_genesis),
     beaconPeriod: Number(v.beacon_period),
   }
@@ -240,6 +246,7 @@ export function configScVal(c: MarketConfig): xdr.ScVal {
     judge_key: blob(c.judgeKey),
     fee_bps: u32(c.feeBps),
     rating_unit: i128(c.ratingUnit),
+    min_lock: i128(c.minLock),
     beacon_genesis: u64(c.beaconGenesis),
     beacon_period: u64(c.beaconPeriod),
   })
@@ -273,16 +280,10 @@ export interface AwardArgs {
   handover: Uint8Array
 }
 
-/** A call to the contract: which function, with what. */
-export interface Call {
-  fn: string
-  args: xdr.ScVal[]
-}
-
 /** What the contract's errors (contracts/market/src/types.rs) mean to whoever made the call. */
 const REFUSALS: Record<number, string> = {
   101: 'the amount is not possible',
-  102: 'the payment has not arrived in the market',
+  102: 'there is no such money in the market',
   110: 'there is no such host',
   111: 'this account has joined as a host already',
   112: 'the name or the hardware is longer than 64 characters',
@@ -314,15 +315,25 @@ export function refusal(e: unknown): string | undefined {
 /** The market's calls. `MarketContract` sends them; an x402 request carries one inside. */
 export const calls = {
   register: (account: string, boxKey: Uint8Array, name: string, hardware: string): Call => ({ fn: 'register', args: [address(account), blob(boxKey), text(name), text(hardware)] }),
-  topUp: (from: string, hostId: number, amount: bigint): Call => ({ fn: 'top_up', args: [address(from), u32(hostId), i128(amount)] }),
-  topUpPaid: (hostId: number, amount: bigint): Call => ({ fn: 'top_up_paid', args: [u32(hostId), i128(amount)] }),
+  topUp: (from: string, hostId: number, amount: bigint): Call => ({ fn: 'top_up', args: [address(from), u32(hostId), i128(amount)], pays: amount }),
   withdraw: (hostId: number, amount: bigint): Call => ({ fn: 'withdraw', args: [u32(hostId), i128(amount)] }),
   setVerified: (hostId: number, verified: boolean): Call => ({ fn: 'set_verified', args: [u32(hostId), nativeToScVal(verified)] }),
+  setPeople: (p: Pick<MarketConfig, 'operator' | 'sealKey' | 'judge' | 'judgeKey'>): Call => ({ fn: 'set_people', args: [address(p.operator), blob(p.sealKey), address(p.judge), blob(p.judgeKey)] }),
+  setAdmin: (admin: string): Call => ({ fn: 'set_admin', args: [address(admin)] }),
 
-  post: (client: string, t: Terms, budgetBox: Uint8Array, sealedJob: Uint8Array): Call => ({ fn: 'post', args: [address(client), termsScVal(t), blob(budgetBox), blob(sealedJob)] }),
+  post: (client: string, t: Terms, budgetBox: Uint8Array, sealedJob: Uint8Array): Call => ({ fn: 'post', args: [address(client), termsScVal(t), blob(budgetBox), blob(sealedJob)], pays: t.lock }),
+  /** With an x402 payment of the lock next to it. */
   postPaid: (client: string, t: Terms, budgetBox: Uint8Array, sealedJob: Uint8Array): Call => ({ fn: 'post_paid', args: [address(client), termsScVal(t), blob(budgetBox), blob(sealedJob)] }),
-  refundPaid: (to: string, amount: bigint): Call => ({ fn: 'refund_paid', args: [address(to), i128(amount)] }),
-  bid: (job: number, hostId: number, bid: SealedOffer, standby: boolean): Call => ({ fn: 'bid', args: [u32(job), u32(hostId), blob(bid.commitment), blob(bid.box), nativeToScVal(standby)] }),
+  bid: (job: Pick<Job, 'id' | 'deposit'>, hostId: number, bid: SealedOffer, standby: boolean): Call => ({
+    fn: 'bid',
+    args: [u32(job.id), u32(hostId), blob(bid.commitment), blob(bid.box), nativeToScVal(standby)],
+    pays: job.deposit,
+  }),
+  /** With an x402 payment of `paid` next to it. */
+  bidPaid: (job: number, hostId: number, bid: SealedOffer, standby: boolean, paid: bigint): Call => ({
+    fn: 'bid_paid',
+    args: [u32(job), u32(hostId), blob(bid.commitment), blob(bid.box), nativeToScVal(standby), i128(paid)],
+  }),
   award: (job: number, a: AwardArgs): Call => {
     const unreadable = a.unreadable.map((u) => struct({ slot: u32(u.slot), shared: blob(u.shared), proof: blob(u.proof) }))
     return { fn: 'award', args: [u32(job), u32(a.winner ?? NOBODY), u64(a.price), u32(a.time), u64(a.budget), xdr.ScVal.scvVec(unreadable), blob(a.proof), blob(a.handover)] }
@@ -333,14 +344,17 @@ export const calls = {
   expire: (job: number): Call => ({ fn: 'expire', args: [u32(job)] }),
   approve: (job: number, stars: number): Call => ({ fn: 'approve', args: [u32(job), u32(stars)] }),
   settle: (job: number): Call => ({ fn: 'settle', args: [u32(job)] }),
-  reject: (job: number, sealedComplaint: Uint8Array): Call => ({ fn: 'reject', args: [u32(job), blob(sealedComplaint)] }),
+  reject: (job: Pick<Job, 'id' | 'deposit'>, sealedComplaint: Uint8Array): Call => ({ fn: 'reject', args: [u32(job.id), blob(sealedComplaint)], pays: job.deposit }),
   judge: (job: number, payHost: boolean): Call => ({ fn: 'judge', args: [u32(job), nativeToScVal(payHost)] }),
-  split: (job: number): Call => ({ fn: 'split', args: [u32(job)] }),
+  close: (job: number): Call => ({ fn: 'close', args: [u32(job)] }),
   collect: (who: string): Call => ({ fn: 'collect', args: [address(who)] }),
 }
 
+/** How long the market's set-up is good for before it is read again. Its people and their keys can be replaced. */
+const CONFIG_FOR_MS = 60_000
+
 export class MarketContract {
-  private known?: Promise<MarketConfig>
+  private known?: { config: Promise<MarketConfig>; until: number }
 
   constructor(
     readonly server: rpc.Server,
@@ -352,11 +366,24 @@ export class MarketContract {
     return simulateCall(this.server, 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', this.id, fn, args)
   }
 
-  /** What the market was set up with. Read once. */
-  config(): Promise<MarketConfig> {
-    this.known ??= this.view('config').then((c) => readConfig(c as Raw))
-    this.known.catch(() => (this.known = undefined))
-    return this.known
+  /** How the market is set up. Read again after a minute, or right now if it has to be `fresh`. */
+  async config(fresh = false): Promise<MarketConfig> {
+    if (fresh || !this.known || Date.now() > this.known.until) {
+      const config = this.view('config').then((c) => {
+        const read = readConfig(c as Raw)
+        // All amounts here are in XLM. With another token the same number would be other money.
+        if (read.token !== XLM_SAC_TESTNET) throw new Error('this market is not paid in XLM')
+        return read
+      })
+      const known = (this.known = { config, until: Date.now() + CONFIG_FOR_MS })
+      config.catch(() => this.known === known && (this.known = undefined))
+    }
+    return this.known.config
+  }
+
+  /** When its operator, its judge and their keys were last set (unix seconds). */
+  peopleSince(): Promise<number> {
+    return this.view('people_since').then(Number)
   }
 
   async job(id: number): Promise<Job> {
@@ -376,6 +403,12 @@ export class MarketContract {
   async sealed(job: number, who: number): Promise<Uint8Array | undefined> {
     const box = await this.view('sealed', u32(job), u32(who))
     return box ? bytes(box) : undefined
+  }
+
+  /** Why the operator left a host's bid out, if it did, and the operator's key at that time. */
+  async evidence(job: number, hostId: number): Promise<(Evidence & { sealKey: Uint8Array }) | undefined> {
+    const e = (await this.view('evidence', u32(job), u32(hostId))) as Raw | null | undefined
+    return e ? { sealKey: bytes(e.seal_key), shared: bytes(e.shared), proof: bytes(e.proof) } : undefined
   }
 
   async paper(job: number, which: Paper): Promise<Uint8Array | undefined> {
@@ -411,7 +444,7 @@ export class MarketContract {
   tag = (job: number) => jobTag(this.id, job)
 
   /** Send one of `calls`. */
-  send(from: Caller, { fn, args }: Call, onSigned?: (tx: TxRef) => void): Promise<SentTx> {
-    return from.call(this.server, this.id, fn, args, onSigned)
+  send(from: Caller, call: Call): Promise<SentTx> {
+    return from.call(this.server, this.id, call)
   }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
-import { Keypair } from '@stellar/stellar-sdk'
-import { friendbot, refusal, type FullJob, type Offer } from '@market/core'
+import { Keypair, Networks } from '@stellar/stellar-sdk'
+import { friendbot, refusal, TESTNET, type FullJob, type Offer } from '@market/core'
 import { HostClient, MarketClient, sponsoredBy, type PostedJob, type Posting } from '@market/sdk'
 import { market } from './chain.ts'
 import { MARKET, OPERATOR_URL } from './config.ts'
@@ -9,6 +9,10 @@ import { MARKET, OPERATOR_URL } from './config.ts'
  * Who you are on this site: two testnet accounts with play money, one to put
  * out jobs and one to bid with, made here and kept in this browser only.
  * They are two because nobody can bid for a job of their own.
+ *
+ * Any script that got into this page could read their keys. That will do for
+ * play money and for nothing else, so this makes no accounts on the main
+ * network: there, people have to sign with a wallet of their own.
  */
 type Side = 'client' | 'host'
 
@@ -46,6 +50,7 @@ const keyOf = (side: Side): Keypair | undefined => {
 async function account(side: Side): Promise<Keypair> {
   const known = keyOf(side)
   if (known) return known
+  if (TESTNET.passphrase === Networks.PUBLIC) throw new Error('this page makes accounts for play money only')
   const key = Keypair.random()
   await friendbot(key.publicKey())
   write((k) => (k[side] = key.secret()))

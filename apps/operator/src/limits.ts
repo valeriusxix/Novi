@@ -75,9 +75,9 @@ function addressKey(address: string): string | undefined {
  * client can send any header it likes. In a list (x-forwarded-for) only the
  * last entry was written by the nearest proxy, so that one is used.
  *
- * Returns undefined if the header is missing or is not an address. The caller
- * should then skip the per-client limit: everyone sharing one allowance would
- * let a single client lock the others out.
+ * Returns undefined if the header is missing or is not an address. Everyone who
+ * comes like that then has to share one allowance. It is better that they can
+ * lock each other out than that a wrong setting lifts the limits for all.
  */
 export function clientAddress(req: IncomingMessage, header?: string): string | undefined {
   if (!header) return addressKey(req.socket.remoteAddress ?? '')

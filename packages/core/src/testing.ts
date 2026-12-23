@@ -1,8 +1,10 @@
+import { sha256 } from '@noble/hashes/sha2.js'
 import { Keypair, scValToNative, StrKey } from '@stellar/stellar-sdk'
 import { LocalBeacon, roundAt } from './beacon.ts'
-import { jobTag, JOB_STATES, PAPERS, readHost, readJob, type Call, type Job, type JobState, type MarketConfig, type MarketContract, type MarketHost, type Paper } from './market.ts'
-import { CLIENT, sealKeyFrom } from './seal.ts'
-import type { Caller, SentTx, TxRef } from './soroban.ts'
+import { jobTag, JOB_STATES, PAPERS, readHost, readJob, type Job, type JobState, type MarketConfig, type MarketContract, type MarketHost, type Paper } from './market.ts'
+import { XLM_SAC_TESTNET } from './network.ts'
+import { CLIENT, sealKeyFrom, type Evidence, type SealKey } from './seal.ts'
+import type { Call, Caller, SentTx } from './soroban.ts'
 
 /**
  * A market in memory, for tests of the programs around the contract. It keeps
@@ -14,6 +16,10 @@ export class FakeMarket {
   readonly id = StrKey.encodeContract(Buffer.alloc(32, 7))
   readonly operator = Keypair.random()
   readonly judge = Keypair.random()
+  /** What others seal for the two of them. */
+  operatorSeal = sealKeyFrom(Keypair.random().rawSecretKey(), 'operator')
+  judgeSeal = sealKeyFrom(Keypair.random().rawSecretKey(), 'judge')
+  since = 0
   readonly beacon: LocalBeacon
   /** Calls that were made, by whom, with plain values. */
   readonly sent: { fn: string; by: string; args: unknown[] }[] = []
@@ -23,6 +29,7 @@ export class FakeMarket {
   private rawHosts: Record<string, unknown>[] = []
   private boxes = new Map<string, Uint8Array>()
   private papers = new Map<string, Uint8Array>()
+  private reasons = new Map<string, Evidence & { sealKey: Uint8Array }>()
 
   constructor() {
     this.beacon = new LocalBeacon(Math.floor(Date.now() / 1000) - 1000, 1)
@@ -38,14 +45,19 @@ export class FakeMarket {
       admin: this.operator.publicKey(),
       operator: this.operator.publicKey(),
       judge: this.judge.publicKey(),
-      token: StrKey.encodeContract(Buffer.alloc(32, 8)),
-      sealKey: sealKeyFrom(this.operator.rawSecretKey()).publicKey,
-      judgeKey: sealKeyFrom(this.judge.rawSecretKey(), 'judge').publicKey,
+      token: XLM_SAC_TESTNET,
+      sealKey: this.operatorSeal.publicKey,
+      judgeKey: this.judgeSeal.publicKey,
       feeBps: 100,
       ratingUnit: 10_000_000n,
+      minLock: 10n,
       beaconGenesis: this.beacon.genesis,
       beaconPeriod: this.beacon.period,
     }
+  }
+
+  async peopleSince(): Promise<number> {
+    return this.since
   }
 
   tag = (job: number) => jobTag(this.id, job)
@@ -66,6 +78,9 @@ export class FakeMarket {
   async paper(job: number, which: Paper): Promise<Uint8Array | undefined> {
     return this.papers.get(`${job}/${which}`)
   }
+  async evidence(job: number, who: number): Promise<(Evidence & { sealKey: Uint8Array }) | undefined> {
+    return this.reasons.get(`${job}/${who}`)
+  }
   async host(id: number): Promise<MarketHost> {
     return readHost(this.rawHosts[id])
   }
@@ -78,16 +93,24 @@ export class FakeMarket {
   set(id: number, state: JobState, part: Record<string, unknown> = {}): void {
     Object.assign(this.raw[id], { state: JOB_STATES.indexOf(state), ...part })
   }
-  setPaper(id: number, which: Paper, letter: Uint8Array): void {
-    this.papers.set(`${id}/${which}`, letter)
+  setPaper(id: number, which: Paper, letter: Uint8Array | undefined): void {
+    if (letter) this.papers.set(`${id}/${which}`, letter)
+    else this.papers.delete(`${id}/${which}`)
+    if (which === 'result' && letter) this.raw[id].result = sha256(letter)
   }
   setBox(id: number, who: number, box: Uint8Array): void {
     this.boxes.set(`${id}/${who}`, box)
   }
 
-  async send(from: Caller, { fn, args: vals }: Call, onSigned?: (tx: TxRef) => void): Promise<SentTx> {
+  /** The operator says why it leaves this host's bid out. */
+  leaveOut(id: number, slot: number, evidence: Evidence, by: SealKey = this.operatorSeal): void {
+    const j = this.raw[id] as { hosts: number[]; unreadable: number }
+    j.unreadable |= 1 << slot
+    this.reasons.set(`${id}/${j.hosts[slot]}`, { ...evidence, sealKey: by.publicKey })
+  }
+
+  async send(from: Pick<Caller, 'address'>, { fn, args: vals }: Call): Promise<SentTx> {
     const args = vals.map((v) => scValToNative(v) as unknown)
-    onSigned?.({ hash: `tx${this.sent.length + 1}`, maxTime: Math.floor(Date.now() / 1000) + 60 })
     if (this.failNext) {
       const e = this.failNext
       this.failNext = undefined
@@ -114,7 +137,7 @@ export class FakeMarket {
       this.setPaper(id, 'job', letter)
       return id
     }
-    if (fn === 'bid') {
+    if (fn === 'bid' || fn === 'bid_paid') {
       const [job, hostId, commitment, box, standby] = args as [number, number, Uint8Array, Uint8Array, boolean]
       const j = this.raw[job] as { bids: number; hosts: number[]; ratings: number[]; commitments: Uint8Array[]; standby: number }
       j.hosts.push(hostId)
@@ -135,7 +158,7 @@ export class FakeMarket {
       this.setPaper(args[0] as number, paper, args[1] as Uint8Array)
       this.set(args[0] as number, fn === 'deliver' ? 'delivered' : 'disputed')
     }
-    const end = { cancel: 'cancelled', expire: 'missed', settle: 'paid', approve: 'paid', split: 'split', judge: args[1] ? 'paid' : 'refunded' }[fn] as JobState | undefined
+    const end = { cancel: 'cancelled', expire: 'missed', settle: 'paid', approve: 'paid', close: 'undecided', judge: args[1] ? 'paid' : 'refunded' }[fn] as JobState | undefined
     if (end) this.set(args[0] as number, end)
     return undefined
   }

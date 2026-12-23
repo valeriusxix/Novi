@@ -59,17 +59,18 @@ export function operatorHttp(opts: OperatorHttpOptions): Server {
     }
     if (req.method === 'GET' && (path === '/' || path === '/health')) return send(200, { ok: true })
 
-    const client = clientAddress(req, opts.clientIpHeader)
-    if (client === undefined && !warned) {
+    const known = clientAddress(req, opts.clientIpHeader)
+    if (known === undefined && !warned) {
       warned = true
-      log(`requests arrive without a usable ${opts.clientIpHeader} header, so there are no limits per client`)
+      log(`requests arrive without a usable ${opts.clientIpHeader} header, so all of those share one client's allowance`)
     }
-    if (client !== undefined && !requests.take(client)) return refuseAndClose(res, 429, 'too many requests, slow down')
+    const client = known ?? 'nobody knows'
+    if (!requests.take(client)) return refuseAndClose(res, 429, 'too many requests, slow down')
     if (req.method === 'GET' && path === '/info') return send(200, opts.info())
 
     const bids = /^\/x402\/jobs\/(\d{1,9})\/bids$/.exec(path)
     if (req.method !== 'POST' || !(bids || path === '/calls' || path === '/x402/jobs')) return refuseAndClose(res, 404, 'not found')
-    if (client !== undefined && !paidFor.take(client)) return refuseAndClose(res, 429, 'too many calls in a minute, try again soon')
+    if (!paidFor.take(client)) return refuseAndClose(res, 429, 'too many calls in a minute, try again soon')
     let body: string
     try {
       body = await readBody(req)
@@ -77,11 +78,11 @@ export function operatorHttp(opts: OperatorHttpOptions): Server {
       return refuseAndClose(res, e instanceof BodyTooLargeError ? 413 : 400, e instanceof BodyTooLargeError ? e.message : 'could not read the body')
     }
     try {
-      const data = parseBody(body)
-      if (path === '/calls') return send(200, await desk.call(readCall(data)))
+      const call = readCall(parseBody(body))
+      if (path === '/calls') return send(200, await desk.call(call))
       const header = req.headers[PAYMENT]
       const payment = typeof header === 'string' ? { payload: parsePayment(header), id: requestId(path, body, header) } : undefined
-      answer(path, res, send, await (bids ? desk.bid(Number(bids[1]), data, payment) : desk.post(data, payment)))
+      answer(path, res, send, await (bids ? desk.bid(Number(bids[1]), call, payment) : desk.post(call, payment)))
     } catch (e) {
       if (!(e instanceof RequestError)) throw e // ours: logged, and answered with a plain 500
       send(e.status, { error: e.message })

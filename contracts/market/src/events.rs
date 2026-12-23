@@ -3,6 +3,23 @@ use soroban_sdk::{contractevent, Address, BytesN, Symbol};
 
 use crate::types::State;
 
+/// The market has another operator or judge, or other keys to seal for. What is
+/// sealed from now on has to be sealed for these.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeopleChanged {
+    pub operator: Address,
+    pub seal_key: BytesN<32>,
+    pub judge: Address,
+    pub judge_key: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChanged {
+    pub admin: Address,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostRegistered {

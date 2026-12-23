@@ -1,0 +1,8 @@
+# Known holes that cannot be updated away: Stellar's own soroban-env-host, up to
+# its newest version (30.0.1), asks for these two. It runs the contract in the
+# tests here, and is no part of the contract. Look again when it is updated.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0620", # curve25519-dalek 4: wrong results on some processors
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5: timing that could tell about a secret, and there are none here
+]

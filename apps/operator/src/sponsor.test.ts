@@ -1,0 +1,75 @@
+import { Keypair } from '@stellar/stellar-sdk'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { TxRejectedError, TxUnknownError, type SentTx } from '@market/core'
+import { MAX_FEE, Sponsors, sponsorsOf } from './sponsor.ts'
+
+const accounts = sponsorsOf(Keypair.random(), 3)
+/** Work that goes on until it is told to end. */
+let running: { name: string; payer: string; end: (outcome?: Partial<SentTx> | Error) => void }[]
+const begin = (s: Sponsors, name: string, urgent = false) =>
+  s.send(urgent, (payer) => new Promise<SentTx>((resolve, reject) => running.push({ name, payer: payer.publicKey(), end: (o = {}) => (o instanceof Error ? reject(o) : resolve({ hash: name, fee: 100, ...o })) })))
+const settle = () => new Promise((r) => setImmediate(r))
+
+beforeEach(() => void (running = []))
+afterEach(() => vi.useRealTimers())
+
+describe('the accounts that pay fees', () => {
+  it('work at the same time, each on one call at once', async () => {
+    const s = new Sponsors({ accounts, feesPerDay: 1e9 })
+    const all = ['a', 'b', 'c', 'd'].map((n) => begin(s, n))
+    await settle()
+    expect(running.map((r) => r.name)).toEqual(['a', 'b', 'c'])
+    expect(new Set(running.map((r) => r.payer)).size).toBe(3)
+    const [first] = running
+    first.end()
+    await settle()
+    expect(running.at(-1)).toMatchObject({ name: 'd', payer: first.payer })
+    running.forEach((r) => r.end())
+    await Promise.all(all)
+  })
+
+  it('let what cannot wait go first, and tell the others at once when the line is full', async () => {
+    const s = new Sponsors({ accounts, feesPerDay: 1e9, waitingEach: 2 })
+    // One client sends far more than there is room for.
+    const flood = Array.from({ length: 40 }, (_, i) => begin(s, `flood ${i}`))
+    const told = await Promise.all(flood.slice(9).map((p) => p.catch((e: Error & { status?: number }) => e.status)))
+    expect(told).toEqual(Array(31).fill(503)) // three at work and six in line
+    const deliver = begin(s, 'deliver', true)
+    await settle()
+    running[0].end()
+    await settle()
+    expect(running.at(-1)!.name).toBe('deliver')
+    for (let i = 0; i < running.length; i++) {
+      running[i].end()
+      await settle()
+    }
+    await expect(deliver).resolves.toMatchObject({ hash: 'deliver' })
+    await Promise.all(flood.slice(0, 9))
+  })
+
+  it('keep to a budget for the day, with some of it left for what cannot wait', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2027, 0, 1, 12) })
+    const s = new Sponsors({ accounts, feesPerDay: 1000 })
+    const spend = (urgent: boolean, outcome: Partial<SentTx> | Error) => {
+      const done = begin(s, 'x', urgent)
+      return settle().then(() => (running.at(-1)?.end(outcome), done))
+    }
+    await spend(false, { fee: 700 })
+    // What failed on chain was paid for as well.
+    await expect(spend(false, new TxRejectedError('failed', 'x', 'state', 100))).rejects.toThrow('failed')
+    expect(s.spentToday()).toBe(800)
+    await expect(begin(s, 'x')).rejects.toMatchObject({ status: 503 })
+    await spend(true, { fee: 200 })
+    await expect(begin(s, 'x', true)).rejects.toMatchObject({ status: 503 })
+    vi.setSystemTime(Date.UTC(2027, 0, 2, 0, 1))
+    expect(s.spentToday()).toBe(0)
+    await expect(spend(false, new TxUnknownError({ hash: 'x', maxTime: 1 }, 'no answer'))).rejects.toThrow('not known')
+    expect(s.spentToday()).toBe(MAX_FEE)
+  })
+
+  it('are always the same for one secret, and others for another', () => {
+    const secret = Keypair.random()
+    expect(sponsorsOf(secret, 2).map((k) => k.publicKey())).toEqual(sponsorsOf(secret, 3).slice(0, 2).map((k) => k.publicKey()))
+    expect(sponsorsOf(secret, 1)[0].publicKey()).not.toBe(sponsorsOf(Keypair.random(), 1)[0].publicKey())
+  })
+})

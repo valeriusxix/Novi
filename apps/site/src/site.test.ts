@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { Networks } from '@stellar/stellar-sdk'
+import { describe, expect, it, vi } from 'vitest'
 import type { Job } from '@market/core'
 import { shownFrom } from './Round.tsx'
 import { ago, countdown, span, standing } from './words.ts'
@@ -37,5 +38,19 @@ describe('what the site says about a job', () => {
     expect([span(1), span(90), span(900), span(7200), span(3 * 86_400)]).toEqual(['1 second', '90 seconds', '15 minutes', '2 hours', '3 days'])
     expect([countdown(9.2), countdown(61), countdown(3 * 3600 + 120)]).toEqual(['10', '1:01', '3 h 2 min'])
     expect([ago(1000, 1030), ago(1000, 1000 + 7200), ago(1000, 1000 + 3 * 86_400)]).toEqual(['just now', '2 h ago', '3 days ago'])
+  })
+})
+
+describe('the accounts that the site makes', () => {
+  it('are for play money, so there are none on the main network', async () => {
+    const kept: Record<string, string> = {}
+    vi.stubGlobal('localStorage', { getItem: (k: string) => kept[k] ?? null, setItem: (k: string, v: string) => void (kept[k] = v) })
+    vi.doMock('@market/core', async (load) => {
+      const core = await load<typeof import('@market/core')>()
+      return { ...core, TESTNET: { ...core.TESTNET, passphrase: Networks.PUBLIC }, friendbot: async () => undefined }
+    })
+    const { me } = await import('./account.ts')
+    await expect(me.client()).rejects.toThrow('play money only')
+    expect(kept).toEqual({})
   })
 })

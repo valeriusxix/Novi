@@ -19,7 +19,8 @@ export const WORK_KINDS: WorkKind[] = ['primes', 'hash', 'generate', 'custom']
 
 export const WORK_LIMITS = {
   primesMax: 200_000_000,
-  hashRoundsMax: 2_000_000_000,
+  /** The judge does disputed work again on one core, so this is some minutes there. */
+  hashRoundsMax: 500_000_000,
   textMax: 4096,
   maxTokensMax: 256,
 }
@@ -66,10 +67,16 @@ export function detailsHash({ work, salt }: FullJob): Uint8Array {
   return sha256(utf8(canonical({ v: 2, salt, work })))
 }
 
-function readFullJob(text: string | undefined): FullJob | undefined {
+/** A full job, if that is what it is. It was written by somebody else. */
+function asFullJob(value: unknown): FullJob | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const { work, salt } = value as FullJob
+  return workProblem(work) === null && typeof salt === 'string' && /^[0-9a-f]{64}$/.test(salt) ? { work, salt } : undefined
+}
+
+function readJson(text: string | undefined): unknown {
   try {
-    const { work, salt } = JSON.parse(text ?? '') as FullJob
-    return workProblem(work) === null && /^[0-9a-f]{64}$/.test(salt) ? { work, salt } : undefined
+    return JSON.parse(text ?? '')
   } catch {
     return undefined
   }
@@ -83,12 +90,12 @@ const newJob = (client: string, details: Uint8Array) => `job of ${client}: ${Buf
 /** The full job, from the client to the operator. */
 export const sealJob = (job: FullJob, client: string, operator: Uint8Array) => sealLetter(JSON.stringify(job), newJob(client, detailsHash(job)), operator)
 
-export const openJob = (letter: Uint8Array, client: string, details: Uint8Array, operator: SealKey) => readFullJob(openLetter(letter, newJob(client, details), operator))
+export const openJob = (letter: Uint8Array, client: string, details: Uint8Array, operator: SealKey) => asFullJob(readJson(openLetter(letter, newJob(client, details), operator)))
 
 /** The full job, from the operator to the winner. */
 export const sealHandover = (job: FullJob, tag: Uint8Array, host: Uint8Array) => sealLetter(JSON.stringify(job), `handover ${Buffer.from(tag).toString('hex')}`, host)
 
-export const openHandover = (letter: Uint8Array, tag: Uint8Array, host: SealKey) => readFullJob(openLetter(letter, `handover ${Buffer.from(tag).toString('hex')}`, host))
+export const openHandover = (letter: Uint8Array, tag: Uint8Array, host: SealKey) => asFullJob(readJson(openLetter(letter, `handover ${Buffer.from(tag).toString('hex')}`, host)))
 
 /** The result, from the winner to the client. */
 export const sealResult = (output: unknown, tag: Uint8Array, client: Uint8Array) => sealLetter(canonical(output), `result ${Buffer.from(tag).toString('hex')}`, client)
@@ -113,10 +120,10 @@ export interface Complaint {
 
 export const sealComplaint = (c: Complaint, tag: Uint8Array, judge: Uint8Array) => sealLetter(JSON.stringify(c), `complaint ${Buffer.from(tag).toString('hex')}`, judge)
 
+/** The complaint, or undefined if it does not open or is not one. */
 export function openComplaint(letter: Uint8Array, tag: Uint8Array, judge: SealKey): Complaint | undefined {
-  try {
-    return JSON.parse(openLetter(letter, `complaint ${Buffer.from(tag).toString('hex')}`, judge) ?? '') as Complaint
-  } catch {
-    return undefined
-  }
+  const said = readJson(openLetter(letter, `complaint ${Buffer.from(tag).toString('hex')}`, judge))
+  const { reason, job: about, replySecret } = (said ?? {}) as Partial<Record<keyof Complaint, unknown>>
+  const job = asFullJob(about)
+  return job && typeof reason === 'string' && typeof replySecret === 'string' ? { reason, job, replySecret } : undefined
 }

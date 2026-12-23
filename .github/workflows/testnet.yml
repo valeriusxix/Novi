@@ -55,7 +55,7 @@ jobs:
       - name: Install the small language model runtime
         if: inputs.model
         run: npm install --no-save @huggingface/transformers@3.8.1
-      - name: Six jobs end to end, two of them over x402
+      - name: Seven jobs end to end, two of them over x402
         env:
           MARKET_E2E_FUND: ${{ inputs.private && 'pool' || 'plain' }}
           MARKET_HOST_MODEL: ${{ inputs.model && 'HuggingFaceTB/SmolLM2-135M-Instruct' || '' }}
@@ -67,7 +67,7 @@ jobs:
         if: always()
         run: |
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -hv '^    \[server\]' setup.log test.log site.log 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+          grep -Ehv '^    \[(operator|judge|hosts)\]' setup.log test.log site.log 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       # What happened, public ids and pictures of the site (no keys).
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

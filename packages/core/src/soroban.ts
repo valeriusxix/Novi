@@ -15,14 +15,14 @@ import {
   hash,
   type Transaction,
 } from '@stellar/stellar-sdk'
-import { TESTNET } from './network.ts'
+import { serverUrl, TESTNET, XLM_SAC_TESTNET } from './network.ts'
 
 /** Longest one RPC request may take before it is given up (the SDK's default is no limit). */
 export const RPC_TIMEOUT_MS = 15_000
 
 /** Small helpers for sending Soroban transactions with one signer (Node only). */
 export function rpcServer(url: string | undefined = TESTNET.rpcUrl, timeout = RPC_TIMEOUT_MS): rpc.Server {
-  const u = url?.trim() || TESTNET.rpcUrl
+  const u = serverUrl(url?.trim() || TESTNET.rpcUrl)
   return new rpc.Server(u, { allowHttp: u.startsWith('http://'), timeout })
 }
 
@@ -30,6 +30,8 @@ export interface SentTx {
   hash: string
   returnValue?: unknown
   ledger?: number
+  /** What the network took for it, in stroops. */
+  fee?: number
 }
 
 /** How long a transaction stays valid after it is built. */
@@ -55,6 +57,8 @@ export class TxRejectedError extends Error {
      * number, or changed the state that this one was tried out against.
      */
     readonly overtaken?: 'sequence' | 'state',
+    /** What the network took for it all the same, in stroops: a transaction that fails on chain is paid for. */
+    readonly fee?: number,
   ) {
     super(message)
   }
@@ -99,6 +103,8 @@ function outcomeOf(res: rpc.Api.GetTransactionResponse, tx: TxRef): TxOutcome {
 export async function txOutcome(server: rpc.Server, tx: TxRef): Promise<TxOutcome> {
   return outcomeOf(await server.getTransaction(tx.hash), tx)
 }
+
+const feeOf = (res: Partial<Pick<rpc.Api.GetSuccessfulTransactionResponse, 'resultXdr'>>): number | undefined => (res.resultXdr ? Number(res.resultXdr.feeCharged) : undefined)
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const reasonOf = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -156,9 +162,9 @@ export async function submitTx(
       if (outcome === 'success') {
         const ok = res as rpc.Api.GetSuccessfulTransactionResponse
         readFrom(server, ok.ledger)
-        return { hash: ref.hash, returnValue: ok.returnValue ? scValToNative(ok.returnValue) : undefined, ledger: ok.ledger }
+        return { hash: ref.hash, returnValue: ok.returnValue ? scValToNative(ok.returnValue) : undefined, ledger: ok.ledger, fee: feeOf(ok) }
       }
-      if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash, 'state')
+      if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash, 'state', feeOf(res as rpc.Api.GetFailedTransactionResponse))
       if (outcome === 'expired') throw new TxRejectedError(`transaction ${ref.hash} expired before a ledger took it (${why})`, ref.hash)
     }
     if (Date.now() > giveUpAt) throw new TxUnknownError(ref, why)
@@ -231,8 +237,9 @@ export async function sendOp(server: rpc.Server, signer: Keypair, op: xdr.Operat
       // Build it again. If the contract now refuses it, trying it out says so, and why.
       // A classic operation does not depend on such a try-out, so if one fails on chain it would fail again.
       const overtaken = e instanceof TxRejectedError && (e.overtaken === 'sequence' || (e.overtaken === 'state' && opts.soroban !== false))
-      if (!overtaken || attempt >= 3) throw e
-      await pause(1000)
+      if (!overtaken || attempt >= 6) throw e
+      // Two jobs posted at once want the same number, and one of them has to try again. Not all at the same time.
+      await pause(500 + Math.random() * 1000 * attempt)
     }
   }
 }
@@ -336,13 +343,23 @@ export async function friendbot(publicKey: string): Promise<void> {
 
 // ── Who sends a call ─────────────────────────────────────────────────────────
 
+/** A call to a contract: which function, with what. */
+export interface Call {
+  fn: string
+  args: xdr.ScVal[]
+  /** The most that may move from the caller's account to the contract with it, in stroops. Default: nothing. */
+  pays?: bigint
+}
+
 /** Somebody who can make a contract call: with their own transaction, or through somebody who pays the fee. */
 export interface Caller {
   /** The account whose authorization the call carries. */
   readonly address: string
-  /** `onSigned`: see `SendOptions`. Only accounts that send their own transactions know it. */
-  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[], onSigned?: SendOptions['onSigned']): Promise<SentTx>
+  call(server: rpc.Server, contractId: string, call: Call): Promise<SentTx>
 }
+
+/** The most that an account lets the network take for one of its own calls, in stroops, whatever the RPC says it costs. */
+const MAX_OWN_FEE = 50_000_000
 
 /** Sends its own transactions, one after the other, because each takes the account's next sequence number. */
 export class KeyCaller implements Caller {
@@ -353,13 +370,8 @@ export class KeyCaller implements Caller {
     this.address = key.publicKey()
   }
 
-  call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[], onSigned?: SendOptions['onSigned']): Promise<SentTx> {
-    return this.inTurn(() => invoke(server, this.key, contractId, fn, args, { onSigned }))
-  }
-
-  /** Do something else that uses this account's sequence number. */
-  inTurn<T>(work: () => Promise<T>): Promise<T> {
-    const mine = this.last.then(work)
+  call(server: rpc.Server, contractId: string, { fn, args }: Call): Promise<SentTx> {
+    const mine = this.last.then(() => invoke(server, this.key, contractId, fn, args, { maxFee: MAX_OWN_FEE }))
     this.last = mine.catch(() => undefined)
     return mine
   }
@@ -376,8 +388,14 @@ export interface SignedCall {
 /** How long a signed call can be sent, in ledgers: about five minutes. */
 const SIGNED_FOR_LEDGERS = 60
 
-/** Sign a call that asks for this account's authorization, for somebody else to send. */
-export async function signCall(server: rpc.Server, key: Keypair, contractId: string, fn: string, args: xdr.ScVal[], passphrase = TESTNET.passphrase): Promise<SignedCall> {
+/**
+ * Sign a call that asks for this account's authorization, for somebody else to send.
+ *
+ * What there is to sign comes from the RPC, and a signature under something
+ * else, such as a transfer to somebody, would be good for that. So anything
+ * but this call, with the payment that belongs to it, is refused.
+ */
+export async function signCall(server: rpc.Server, key: Keypair, contractId: string, { fn, args, pays = 0n }: Call, passphrase = TESTNET.passphrase): Promise<SignedCall> {
   const op = Operation.invokeContractFunction({ contract: contractId, function: fn, args })
   // Some other account's transaction, so that the call has to ask for this one's signature. It need not exist.
   const tx = new TransactionBuilder(new Account(Keypair.random().publicKey(), '0'), { fee: BASE_FEE, networkPassphrase: passphrase }).addOperation(op).setTimeout(60).build()
@@ -385,16 +403,23 @@ export async function signCall(server: rpc.Server, key: Keypair, contractId: str
   if (rpc.Api.isSimulationError(sim)) throw new TxRejectedError(`the call was refused before it was sent: ${sim.error}`)
   const until = sim.latestLedger + SIGNED_FOR_LEDGERS
   const entries = sim.result?.auth ?? []
+  const me = key.publicKey()
+  if (entries.length > 1) throw new Error(`the RPC asks for more than one signature for "${fn}", so nothing was signed`)
+  for (const entry of entries) {
+    const { function: root, subInvocations: inside } = entry.rootInvocation
+    const paysRight = inside.length === 0 || (inside.length === 1 && isTransfer(inside[0], { from: me, to: contractId, most: pays }))
+    if (signerOf(entry) !== me || !isCall(root, contractId, fn, args) || !paysRight) throw new Error(`the RPC asks for a signature under something else than "${fn}", so nothing was signed`)
+  }
   const auth = await Promise.all(entries.map((e) => authorizeEntry(e, key, until, passphrase)))
   return { fn, args: args.map((a) => a.toXdr('base64')), auth: auth.map((e) => e.toXdr('base64')) }
 }
 
 /**
- * The same without trying the call first, for one that cannot work yet: a bid
- * whose deposit is about to be paid. It covers the call itself and nothing it
- * may lead to, so it cannot take money from the account.
+ * The same without trying the call first, for one that cannot work by itself:
+ * a job or a bid whose money comes as an x402 payment. It covers the call
+ * itself and nothing it may lead to, so it cannot take money from the account.
  */
-export async function signCallUntried(server: rpc.Server, key: Keypair, contractId: string, fn: string, args: xdr.ScVal[], passphrase = TESTNET.passphrase): Promise<SignedCall> {
+export async function signCallUntried(server: rpc.Server, key: Keypair, contractId: string, { fn, args }: Call, passphrase = TESTNET.passphrase): Promise<SignedCall> {
   const { sequence } = await server.getLatestLedger()
   const invocation = new xdr.SorobanAuthorizedInvocation({
     function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
@@ -423,6 +448,46 @@ export async function sendSignedCall(server: rpc.Server, payer: Keypair, contrac
   return sendOp(server, payer, Operation.invokeHostFunction({ func, auth }), opts)
 }
 
+function isCall(f: xdr.SorobanAuthorizedFunction, contractId: string, fn: string, args: xdr.ScVal[]): boolean {
+  if (f.type !== 'sorobanAuthorizedFunctionTypeContractFn') return false
+  const { contractAddress, functionName, args: given } = f.contractFn
+  const same = given.length === args.length && args.every((a, i) => a.toXdr('base64') === given[i].toXdr('base64'))
+  return same && functionName.toString() === fn && Address.fromScAddress(contractAddress).toString() === contractId
+}
+
+export interface ExpectedTransfer {
+  from: string
+  to: string
+  /** Stroops */
+  most: bigint
+}
+
+/** Whether this is a transfer of XLM as expected, and nothing besides. */
+function isTransfer({ function: f, subInvocations }: xdr.SorobanAuthorizedInvocation, { from, to, most }: ExpectedTransfer): boolean {
+  if (subInvocations.length > 0 || f.type !== 'sorobanAuthorizedFunctionTypeContractFn') return false
+  const { contractAddress, functionName, args } = f.contractFn
+  if (functionName.toString() !== 'transfer' || Address.fromScAddress(contractAddress).toString() !== XLM_SAC_TESTNET) return false
+  const [a, b, amount] = args.map((x) => scValToNative(x) as unknown)
+  return a === from && b === to && typeof amount === 'bigint' && amount <= most
+}
+
+/** The same for what an account is about to sign (a HashIDPreimage, base64). For libraries that sign what the RPC gives them. */
+export function signsTransfer(preimage: string, expected: ExpectedTransfer): boolean {
+  const p = xdr.HashIdPreimage.fromXdr(preimage, 'base64')
+  if (p.type === 'envelopeTypeSorobanAuthorization') return isTransfer(p.sorobanAuthorization.invocation, expected)
+  return p.type === 'envelopeTypeSorobanAuthorizationWithAddress' && isTransfer(p.sorobanAuthorizationWithAddress.invocation, expected)
+}
+
+/** The account that signed a call for somebody else to send, if it is one account's. */
+export function signerOfCall({ auth }: SignedCall): string | undefined {
+  try {
+    const signers = new Set(auth.map((e) => signerOf(xdr.SorobanAuthorizationEntry.fromXdr(e, 'base64'))))
+    return signers.size === 1 ? [...signers][0] : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** The account whose signature an entry holds, or undefined if it leaves that to the sender. */
 function signerOf({ credentials: c }: xdr.SorobanAuthorizationEntry): string | undefined {
   if (c.type === 'sorobanCredentialsAddress') return Address.fromScAddress(c.address.address).toString()
@@ -442,8 +507,8 @@ export class SponsoredCaller implements Caller {
     this.address = key.publicKey()
   }
 
-  async call(server: rpc.Server, contractId: string, fn: string, args: xdr.ScVal[]): Promise<SentTx> {
-    const sent = await this.pass(await signCall(server, this.key, contractId, fn, args))
+  async call(server: rpc.Server, contractId: string, call: Call): Promise<SentTx> {
+    const sent = await this.pass(await signCall(server, this.key, contractId, call))
     readFrom(server, sent.ledger)
     return sent
   }

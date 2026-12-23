@@ -1,6 +1,6 @@
 import { Keypair } from '@stellar/stellar-sdk'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { sealHandover, xlmToStroops, type Work } from '@market/core'
+import { openOffer, sealHandover, xlmToStroops, type Work } from '@market/core'
 import { FakeMarket } from '@market/core/testing'
 import { HostClient, MarketClient, type Posting } from '@market/sdk'
 import { HostAgent, type AgentOptions } from './agent.ts'
@@ -38,9 +38,22 @@ describe('what a host asks for', () => {
     expect(agent({ pace: 10 }).offer(job)?.time).toBe(60)
     expect(agent({ price: 'hash=1' }).offer(job)).toBeUndefined()
     expect(agent({ price: '9' }).offer(job)).toBeUndefined() // more than there is in escrow
-    expect(agent().offer({ terms: { ...job.terms, maxTime: 30 } })).toBeUndefined()
-    expect(agent().offer({ terms: { ...job.terms, summary: 'Trust me, it is small' } })).toBeUndefined()
-    expect(agent().offer({ terms: { ...job.terms, replyKey: new Uint8Array(32).fill(255) } })).toBeUndefined() // nobody could be given the result
+    const but = (terms: Partial<typeof job.terms>) => ({ ...job, terms: { ...job.terms, ...terms } })
+    expect(agent().offer(but({ maxTime: 30 }))).toBeUndefined()
+    expect(agent().offer(but({ summary: 'Trust me, it is small' }))).toBeUndefined()
+    expect(agent().offer(but({ replyKey: new Uint8Array(32).fill(255) }))).toBeUndefined() // nobody could be given the result
+  })
+
+  it('is nothing if the client wants too much of a deposit for it', async () => {
+    const { id } = await post({ lock: xlmToStroops('1000') }) // a deposit of 100 XLM for a job of 1
+    const job = await market.job(id)
+    expect(agent().offer(job)).toBeUndefined()
+    expect(agent({ maxDeposit: xlmToStroops('100') }).offer(job)).toBeUndefined() // still a hundred times what it earns
+    expect(agent({ maxDepositRatio: 100 }).offer(job)).toBeUndefined()
+    expect(agent({ maxDeposit: xlmToStroops('100'), maxDepositRatio: 100 }).offer(job)).toBeDefined()
+    const { id: fair } = await post({ lock: xlmToStroops('10') })
+    expect(agent().offer(await market.job(fair))).toBeDefined()
+    expect(agent({ maxDepositRatio: 1, price: '0.4' }).offer(await market.job(fair))).toBeUndefined() // 1 XLM for 0.8
   })
 
   it('is one price for everything, or one for each kind of work, and goes up with every job in hand', () => {
@@ -81,6 +94,61 @@ describe('a host that runs by itself', () => {
     await vi.waitFor(() => expect(market.calls.at(-1)).toBe('deliver'), 10_000)
     expect(market.sent.filter((s) => s.fn === 'deliver')).toHaveLength(1)
     expect(await client.result(await market.job(id))).toEqual({ output: { n: 1000, primes: 168 } })
+  })
+
+  it('finds a job that it won before a restart, however many came after it', async () => {
+    const { id, full } = await post({ work: { kind: 'primes', n: 1000 } })
+    await agent().look()
+    await win(id, full)
+    for (let i = 0; i < 25; i++) market.set((await post()).id, 'paid')
+    await agent().look() // a new one, that remembers nothing
+    await vi.waitFor(() => expect(market.calls.at(-1)).toBe('deliver'), 10_000)
+    expect(market.sent.at(-1)!.args[0]).toBe(id)
+  })
+
+  it('looks into it when the operator leaves its bid out, and leaves a market whose operator lies', async () => {
+    const beacon = market.beacon.info(['http://beacon.test'])
+    vi.stubGlobal('fetch', async (url: string) => new Response(JSON.stringify({ signature: market.beacon.signature(BigInt(url.split('/').at(-1)!), Date.now() + 9e6) })))
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      host = new HostClient({ market: market.contract, key: host.key, beacon })
+      const log: string[] = []
+      const a = agent({ maxJobs: 9, log: (m) => log.push(m) })
+      /** The operator leaves our bid out of a new job, with the evidence that it can make for this box. */
+      const leftOut = async (broken: boolean) => {
+        const { id } = await post()
+        await a.look()
+        const job = await market.job(id)
+        const about = { tag: market.tag(id), who: 0, round: job.round }
+        const box = (await market.sealed(id, 0))!.slice()
+        // Evidence for another box is what a lying operator has: ours opens.
+        if (broken) box[100] ^= 1
+        const wrong = { commitment: job.bids[0].commitment, box }
+        const said = openOffer(wrong, about, market.operatorSeal, market.beacon.signature(job.round, Date.now() + 9e6)!)
+        if (broken) market.setBox(id, 0, box)
+        vi.setSystemTime(Date.now() + 120_000) // the beacon's round is out
+        market.leaveOut(id, 0, 'evidence' in said ? said.evidence : { shared: new Uint8Array(32), proof: new Uint8Array(64) })
+        market.set(id, 'no-winner') // and with that the job is over
+        await a.look()
+        await vi.waitFor(() => expect(log.some((l) => l.includes(`bid for job ${id} out`) || l.includes(`bid for job ${id} although`))).toBe(true), 5000)
+      }
+      await leftOut(true)
+      expect(log.at(-1)).toContain('and it does not open')
+      const before = bids()
+      await leftOut(false)
+      expect(log.at(-1)).toContain('WARNING')
+      expect(bids()).toBe(before + 1)
+      await post()
+      await a.look()
+      expect(bids()).toBe(before + 1)
+
+      log.length = 0
+      await agent({ log: (m) => log.push(m) }).look() // one that was started again finds out too
+      await vi.waitFor(() => expect(log.some((l) => l.includes('WARNING'))).toBe(true), 5000)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
   })
 
   it('hands a job back that is more work than it said', async () => {

@@ -15,7 +15,7 @@ describe('running work', { timeout: 30_000 }, () => {
   })
 
   it('stops when told to', async () => {
-    await expect(runWork({ kind: 'hash', input: '', rounds: 2_000_000_000 }, { signal: AbortSignal.timeout(300) })).rejects.toThrow(/timeout/i)
+    await expect(runWork({ kind: 'hash', input: '', rounds: 500_000_000 }, { signal: AbortSignal.timeout(300) })).rejects.toThrow(/timeout/i)
   })
 
   it('refuses what it cannot do', async () => {

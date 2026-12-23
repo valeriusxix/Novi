@@ -218,8 +218,8 @@ const STEPS = [
   ['A client posts a job', 'It says in a line what the work is, and seals the rest: the full job and the budget. A round sum above the budget goes into escrow, so the lock does not give the budget away.'],
   ['Hosts seal their bids', 'A bid is a price and a time, with a deposit of a tenth of the escrow. It has two locks. One opens with a public random beacon, after bidding ends. The other opens with the operator’s key.'],
   ['The best bid wins', 'Price against budget, the host’s rating and its time are weighed the way the client chose. The operator has to prove to the contract that the winner scored best, without showing the losing prices.'],
-  ['The host does the work', 'Only the winner gets to read the job. It hands in the result sealed for the client. If it misses its own deadline it loses the deposit, half to the client and half destroyed, and the next best bid takes over.'],
-  ['The client approves', 'The host is paid and rated. A client that says nothing in time counts as content. One that rejects the result puts up a deposit too, and a judge decides who loses theirs.'],
+  ['The host does the work', 'Only the winner gets to read the job. It hands in the result sealed for the client. If it misses its own deadline it loses the deposit, and the next best bid takes over. A lost deposit goes to nobody, so nobody gains from a job that fails.'],
+  ['The client approves', 'The host is paid and rated. A client that says nothing in time counts as content. One that rejects the result puts up a deposit too, and a judge decides who loses theirs. Without a verdict in a week, nobody gets the price and both lose half a deposit.'],
 ]
 
 type Seen = ['dark' | 'half' | 'full', string]
