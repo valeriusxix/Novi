@@ -28,6 +28,8 @@ The agent's payment channel: [`CC6D556G6L3GU2OG2FFMY3Y3JNZSLXXQXS4US5V6SQDI4GUTK
 
 **The end:** the relay [closes the channel](https://stellar.expert/explorer/testnet/tx/a638e13bd4bb4970cb016f7368019117d695afd5ac796e5fabdf7e6219e2e9c2) at 0.03 XLM, the rest goes back to the agent's account, and it [anchors the receipts](https://stellar.expert/explorer/testnet/tx/fac101b64492657d5f9a943f145924856b695262d17e99053a7a55809336b848). The audit then checks all three against their auctions.
 
+The latest run, also with a private wallet, is at [`CD7B6Q2HW7ZN2OYV7HY7KEIEZWZKGEPP3W34X5BXJ3WOIKWPS6GCEP4C`](https://stellar.expert/explorer/testnet/contract/CD7B6Q2HW7ZN2OYV7HY7KEIEZWZKGEPP3W34X5BXJ3WOIKWPS6GCEP4C). Three different hosts won there, one of them a job for a small language model, and then a test rented through the site in Chrome, starting with no wallet, with the channel [`CBMTBBV5MHSTLN5UQDA6PLVCOYE3K6ARQI4JBK6RCCP5XITK5CXFNEXO`](https://stellar.expert/explorer/testnet/contract/CBMTBBV5MHSTLN5UQDA6PLVCOYE3K6ARQI4JBK6RCCP5XITK5CXFNEXO).
+
 An earlier run, funded without the pool, is at [`CB2LYIWPVNEZ2PDU2A6ZVJRNEET4QZYYRWNSJTNXYGPU54E2DAY3ESJT`](https://stellar.expert/explorer/testnet/contract/CB2LYIWPVNEZ2PDU2A6ZVJRNEET4QZYYRWNSJTNXYGPU54E2DAY3ESJT).
 
 ## What it costs
