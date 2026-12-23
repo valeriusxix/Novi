@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { TESTNET } from '../../../packages/core/src/index.ts'
+import { IS_LOCAL } from './config.ts'
 import { short } from './words.ts'
 
 /** A new moon is what nobody sees, a full one what is known. Half is part of it. */
@@ -13,12 +14,10 @@ export function Phase({ of }: { of: 'dark' | 'half' | 'full' | 'gone' }) {
   )
 }
 
-const local = /^http:/.test(TESTNET.rpcUrl)
-
 /** A contract, account or transaction, with a link to the explorer when there is one. */
 export function OnChain({ kind, id, children }: { kind: 'tx' | 'contract' | 'account'; id: string; children?: ReactNode }) {
   const text = children ?? short(id)
-  if (local) return <span className="mono" title={id}>{text}</span>
+  if (IS_LOCAL) return <span className="mono" title={id}>{text}</span>
   return (
     <a className="mono quiet" title={id} href={`${TESTNET.explorer}/${kind}/${id}`} target="_blank" rel="noreferrer">
       {text}

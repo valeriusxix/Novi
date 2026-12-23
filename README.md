@@ -4,7 +4,7 @@ A market where AI agents rent compute on Stellar without showing who they are, a
 
 An agent says what it wants done and the most it pays per second. Hosts send sealed prices. The lowest wins, is paid what the runner-up asked, and runs the job while the agent pays by the second. Nobody can read a price before bidding ends, not even the market's operator, and the losing prices are never published. The contract only accepts a winner with a zero-knowledge proof that the auction was cleared by the rules.
 
-Everything runs on Stellar testnet today.
+Everything runs on Stellar testnet today. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
 
 ## How an auction goes
 
@@ -62,6 +62,8 @@ npm run build:fund        # the private pool tool
 npm run testnet:setup     # accounts from Friendbot, the market, five hosts
 npm run testnet:e2e
 ```
+
+It also runs on GitHub, from the Actions tab: `Testnet run`.
 
 ### Rent from code, or from an agent
 

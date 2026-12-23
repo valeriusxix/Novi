@@ -66,7 +66,7 @@ function Hero({ auctions }: { auctions: Live<Auction[]> }) {
             )}
           </>
         ) : (
-          <span>{!MARKET ? 'No market contract is set for this site' : auctions.failed ? 'Stellar testnet is not answering right now' : list ? 'No auctions yet' : 'Reading the market from Stellar testnet'}</span>
+          <span>{auctions.failed ? 'Stellar testnet is not answering right now' : list ? 'No auctions yet' : 'Reading the market from Stellar testnet'}</span>
         )}
       </div>
     </section>
@@ -91,7 +91,7 @@ function Auctions({ auctions }: { auctions: Live<Auction[]> }) {
   return (
     <section id="auctions">
       <h2>Latest auctions</h2>
-      <p className="lead">Read straight from the market contract {MARKET && <OnChain kind="contract" id={MARKET} />}. A dark moon is a sealed bid, the lit one won.</p>
+      <p className="lead">Read straight from the market contract <OnChain kind="contract" id={MARKET} />. A dark moon is a sealed bid, the lit one won.</p>
       {list?.length ? (
         <div className="scroll">
           <table>

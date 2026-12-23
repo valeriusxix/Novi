@@ -9,7 +9,7 @@
  * Takes the settings listed in run.ts, and:
  *
  *   MARKET_HOSTS            the hosts as JSON: [{ "secret": "S...", "price": "0.004" }, ...], with each
- *                           one's key as registered in the market and its price per second in XLM
+ *                           one's key as registered in the market and its price (as in apps/host/src/prices.ts)
  *   MARKET_STATE_DIR        default: the disk (volume) attached to the service on Railway, if there is
  *                           one, and otherwise "none", because files elsewhere are gone after a deploy.
  *                           Without a folder the relay collects vouchers sooner, and before it stops.
@@ -19,7 +19,7 @@
  *   MARKET_HOST_MODEL       optional model for generate jobs (needs @huggingface/transformers)
  */
 import { Keypair } from '@stellar/stellar-sdk'
-import { envOr, MarketContract, requireEnv, rpcServer, xlmToStroops } from '../../../packages/core/src/index.ts'
+import { envOr, MarketContract, requireEnv, rpcServer } from '../../../packages/core/src/index.ts'
 import { keepAnnounced } from '../../host/src/announce.ts'
 import { startHost } from '../../host/src/run.ts'
 import { startRelay } from './run.ts'
@@ -32,7 +32,7 @@ const hosts = await Promise.all(
   wanted.map(async ({ secret, price }, i) => {
     const key = Keypair.fromSecret(secret)
     const log = (msg: string) => console.log(`[host ${i + 1}] ${msg}`)
-    return { key, ...(await startHost({ key, market, relayKey, price: xlmToStroops(price), port: 0, model: envOr('MARKET_HOST_MODEL', ''), maxJobs: 2, log })) }
+    return { key, ...(await startHost({ key, market, relayKey, price, port: 0, model: envOr('MARKET_HOST_MODEL', ''), maxJobs: 2, log })) }
   }),
 )
 

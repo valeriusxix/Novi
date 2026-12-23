@@ -133,7 +133,7 @@ void main() {
   vec3 paint = mix(mix(low, high, smoothstep(.12, .92, s.z)), stain, s.w * .72);
   float rim = pow(1. - round.z, 3.2);
   float side = .5 + .5 * dot(normalize(uv + 1e-4), vec2(-.86, .51));
-  vec3 dusk = paint * .02 + vec3(.3, .31, .34) * pow(rim, 1.6) * side * side * (1. - lit * .8) + vec3(.03, .034, .045) * rim;
+  vec3 dusk = paint * .03 + vec3(.62, .63, .68) * pow(rim, 1.4) * side * side * (1. - lit * .85) + vec3(.045, .05, .064) * rim;
   vec3 colour = paint * paint * light * 1.75 + dusk;
   colour = pow(colour / (1. + colour * .28), vec3(1. / 1.75));
   float a = cover * alpha;

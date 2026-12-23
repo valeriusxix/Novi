@@ -209,13 +209,19 @@ impl Network {
                 let limit = p["pagination"]["limit"].as_u64().unwrap_or(100) as usize;
                 let after = p["pagination"]["cursor"].as_str().unwrap_or("").to_string();
                 let contracts: Vec<&str> = p["filters"].as_array().into_iter().flatten().flat_map(|f| f["contractIds"].as_array().into_iter().flatten()).filter_map(|c| c.as_str()).collect();
+                // Lists of topics to match, one place at a time. "*" is anything.
+                let topics: Vec<&Vec<Value>> = p["filters"].as_array().into_iter().flatten().flat_map(|f| f["topics"].as_array().into_iter().flatten()).filter_map(|t| t.as_array()).collect();
+                let matches = |e: &Value| {
+                    let has = e["topic"].as_array().unwrap();
+                    topics.is_empty() || topics.iter().any(|t| t.len() == has.len() && t.iter().zip(has).all(|(want, got)| want == "*" || want == got))
+                };
                 let events: Vec<Value> = l
                     .events
                     .iter()
                     .filter(|e| e.ledger >= from && e.ledger < to)
                     .map(event_json)
                     .filter(|e| contracts.is_empty() || contracts.contains(&e["contractId"].as_str().unwrap()))
-                    .filter(|e| e["id"].as_str().unwrap() > after.as_str())
+                    .filter(|e| matches(e) && e["id"].as_str().unwrap() > after.as_str())
                     .take(limit)
                     .collect();
                 let cursor = events.last().map(|e| e["id"].clone()).unwrap_or(json!(after));

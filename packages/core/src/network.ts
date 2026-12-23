@@ -1,8 +1,9 @@
 import { Asset, Networks } from '@stellar/stellar-sdk'
 
-// process.env only exists in Node; the site runs this code in the browser.
-const env: Record<string, string | undefined> =
-  typeof process !== 'undefined' && process.env ? process.env : {}
+// The site runs this code in the browser, where apps/site/src/env.ts puts its settings in the same place.
+// Written like this because its build replaces the words "process.env" with an empty object.
+const { process: host } = globalThis as { process?: { env?: Record<string, string | undefined> } }
+const env = host?.env ?? {}
 
 /** An environment variable, or `fallback` when it is unset or empty (MCP configs often hold ""). */
 export function envOr(name: string, fallback: string): string {

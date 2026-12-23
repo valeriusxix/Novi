@@ -15,7 +15,7 @@ export const DEPOSIT_XLM = '2'
 
 export const JOBS: { id: string; label: string; takes: string; spec: JobSpec }[] = [
   { id: 'primes', label: 'Count the primes below 100 million', takes: 'About a second', spec: { kind: 'primes', n: 100_000_000 } },
-  { id: 'hash', label: 'SHA-256 chain, 5 million rounds', takes: 'Several seconds', spec: { kind: 'hash', input: 'market', rounds: 5_000_000 } },
+  { id: 'hash', label: 'SHA-256 chain, 3 million rounds', takes: 'Several seconds', spec: { kind: 'hash', input: 'market', rounds: 3_000_000 } },
   { id: 'long', label: 'SHA-256 chain, 2 billion rounds', takes: 'Runs until your budget is used up', spec: { kind: 'hash', input: 'market', rounds: 2_000_000_000 } },
   { id: 'generate', label: 'Continue a sentence with a small language model', takes: 'A few seconds', spec: { kind: 'generate', prompt: 'A private market for compute is', maxTokens: 32 } },
 ]
@@ -37,6 +37,7 @@ export interface Rental {
 
 export interface RelayInfo {
   relay: string
+  market?: string
   channelWasm?: string
   hostsOnline: number
   generate?: boolean
@@ -50,7 +51,7 @@ export async function relayInfo(): Promise<RelayInfo> {
 
 /** The relay must be the one that the contract names, and take the channel code that this page knows. */
 function checkRelay(info: RelayInfo, config: MarketConfig) {
-  if (info.relay !== config.relay) throw new Error('The server that answered is not the operator named in the market contract, so this page sends it nothing.')
+  if (info.relay !== config.relay || info.market !== MARKET) throw new Error('The server that answered is not the operator named in the market contract, so this page sends it nothing.')
   if (info.channelWasm !== CHANNEL_WASM) throw new Error('The operator asks for a payment channel that this page does not know, so it puts no money in one.')
 }
 

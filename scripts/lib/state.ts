@@ -16,7 +16,7 @@ export type Role = 'admin' | 'relay' | 'renter' | 'session'
 
 export interface DemoHost {
   hardware: string
-  /** XLM a second. */
+  /** XLM a second, for each kind of work (apps/host/src/prices.ts). */
   price: string
   key: string
   owner: string
@@ -62,4 +62,10 @@ export function logTx(s: State, label: string, hash: string): void {
   s.txs.push({ label, hash, at: new Date().toISOString() })
   save(s)
   console.log(`  ✓ ${label}\n    ${txLink(hash)}`)
+}
+
+/** The settings of apps/relay/src/serve.ts for the market that is set up: its relay, and all demo hosts. */
+export function serverSettings({ market, keys, hosts }: State): Record<'MARKET_RELAY_SECRET' | 'MARKET_CONTRACT' | 'MARKET_HOSTS', string> {
+  if (!keys.relay || !market || !hosts.length || hosts.some((h) => h.id === undefined)) throw new Error('No market is set up. Run `npm run testnet:setup` first.')
+  return { MARKET_RELAY_SECRET: keys.relay, MARKET_CONTRACT: market.id, MARKET_HOSTS: JSON.stringify(hosts.map((h) => ({ secret: h.key, price: h.price }))) }
 }

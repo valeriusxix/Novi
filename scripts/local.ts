@@ -4,6 +4,7 @@
  * end-to-end run as on testnet. Needs Rust and no internet.
  *
  *   npm run local            set up, run everything end to end, stop
+ *   npm run local -- --browser  the same, and then rent through the site in a browser (see site-check.ts)
  *   npm run local -- --site  set up, then keep a relay, five hosts and the site running
  *   npm run local -- --stay  set up and keep only the network running
  */
@@ -43,29 +44,27 @@ Object.assign(process.env, {
 })
 rmSync(`${ROOT}.market/local.json`, { force: true }) // the network starts empty
 // Read only now, because it goes by the settings above.
-const { load } = await import('./lib/state.ts')
+const { load, serverSettings } = await import('./lib/state.ts')
 
 const run = (name: string, file: string) =>
   new Promise<void>((resolve, reject) => startScript(name, file).on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${name} failed`)))))
 
-process.on('SIGINT', () => {
-  stopAll()
-  process.exit(0)
-})
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    stopAll()
+    process.exit(0)
+  })
+}
 try {
+  if (await fetch(process.env.MARKET_RPC_URL!).then(() => true, () => false)) throw new Error(`Something already runs on port ${RPC_PORT}: another local market? Stop it first.`)
   start('network', [`${ROOT}tools/localnet/target/release/localnet`, String(RPC_PORT), '1000'])
   await until('the local network', () => fetch(process.env.MARKET_RPC_URL!).then((r) => r.ok))
   await run('setup', 'scripts/setup.ts')
   if (process.argv.includes('--site')) {
-    const { market, keys, hosts } = load()
-    startScript('relay', 'apps/relay/src/serve.ts', {
-      MARKET_RELAY_SECRET: keys.relay!,
-      MARKET_CONTRACT: market!.id,
-      MARKET_HOSTS: JSON.stringify(hosts.map((h) => ({ secret: h.key, price: h.price }))),
-      PORT: '8787',
-    })
-    start('site', ['npm', 'run', '-s', 'dev', '-w', '@market/site'], {
-      VITE_MARKET_CONTRACT: market!.id,
+    const settings = serverSettings(load())
+    startScript('relay', 'apps/relay/src/serve.ts', { ...settings, PORT: '8787' })
+    start('site', [process.execPath, 'node_modules/vite/bin/vite.js', 'apps/site'], {
+      VITE_MARKET_CONTRACT: settings.MARKET_CONTRACT,
       VITE_MARKET_RELAY_URL: 'http://127.0.0.1:8787',
       VITE_MARKET_RPC_URL: process.env.MARKET_RPC_URL!,
       VITE_MARKET_FRIENDBOT_URL: process.env.MARKET_FRIENDBOT_URL!,
@@ -79,6 +78,7 @@ try {
     await new Promise(() => undefined)
   }
   await run('e2e', 'scripts/e2e.ts')
+  if (process.argv.includes('--browser')) await run('site', 'scripts/site-check.ts')
 } catch (e) {
   console.error(e instanceof Error ? e.message : e)
   process.exitCode = 1

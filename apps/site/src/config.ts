@@ -3,10 +3,16 @@ const env = import.meta.env as Record<string, string | undefined>
 /** The product's name, wherever the site says it. A working name for now. */
 export const NAME = 'Compute market'
 
-/** The market contract. Everything the site shows comes from it. */
-export const MARKET = env.VITE_MARKET_CONTRACT ?? ''
+/** The market contract. Everything the site shows comes from it. By default the one of the run in docs/testnet.md. */
+export const MARKET = env.VITE_MARKET_CONTRACT ?? 'CDT7SNOKUVBFPYQN2SWZGOYM4J2UEE52ZVMIEDDBDE22JN4JGNKPUWT4'
 
-/** The relay that opens auctions. Without one the site shows the market but cannot rent. */
+/**
+ * The relay that opens auctions. Without one the site shows the market but cannot rent.
+ * Its address also has to be in connect-src in vercel.json, or browsers will not call it.
+ */
 export const RELAY_URL = (env.VITE_MARKET_RELAY_URL ?? '').replace(/\/$/, '')
 
 export const REPO = 'https://github.com/valeriusxix/cella-market'
+
+/** A network on this machine (`npm run local -- --site`): quicker ledgers, and no explorer. */
+export const IS_LOCAL = /^http:/.test(env.VITE_MARKET_RPC_URL ?? '')

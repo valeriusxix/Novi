@@ -36,9 +36,11 @@ import {
   stroopsToXlm,
   XLM_SAC_TESTNET,
   xlmToStroops,
+  type JobSpec,
   type SealedBid,
 } from '../packages/core/src/index.ts'
 import { BEACON } from '../packages/core/src/beacon.ts'
+import { readPrices } from '../apps/host/src/prices.ts'
 import { MarketClient, type RentResult } from '../packages/sdk/src/index.ts'
 import { fundSessionPrivately } from './lib/fund.ts'
 import { ROOT, sleep, startScript, stopAll, until } from './lib/processes.ts'
@@ -61,7 +63,7 @@ async function showAuction(market: MarketContract, r: Pick<RentResult, 'auction'
   console.log(`    host ${a.winner} won and is paid ${stroopsToXlm(a.price!)} XLM a second, what the runner-up asked`)
   const asked = a.bids
     .filter((b) => !b.unreadable)
-    .map((b) => ({ id: b.hostId, price: xlmToStroops(hosts.find((h) => h.id === b.hostId)!.price) }))
+    .map((b) => ({ id: b.hostId, price: readPrices(hosts.find((h) => h.id === b.hostId)!.price)(a.kind as JobSpec['kind'])! }))
     .sort((x, y) => (x.price < y.price ? -1 : 1))
   check(a.bids.length === hosts.length, `${hosts.length} bids in auction ${a.id}, not ${a.bids.length}`)
   check(a.winner === asked[0].id && a.winner === r.hostId, `host ${asked[0].id} asked the least`)

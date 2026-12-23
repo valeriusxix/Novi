@@ -4,7 +4,8 @@
  *   MARKET_HOST_SECRET   host key (S...), as registered in the market. Its account pays the fees
  *                        for its bids, so it needs a little XLM. Earnings go to the host's owner.
  *   MARKET_CONTRACT      market contract id (C...)
- *   MARKET_HOST_PRICE    what a second of work costs you, in XLM (default 0.005)
+ *   MARKET_HOST_PRICE    what a second of work costs you, in XLM (default 0.005), or a price for each
+ *                        kind of work you want: primes=0.004,hash=0.0085
  *   MARKET_RELAY_KEY     relay public key (G...); only requests it signs are served
  *   MARKET_RELAY_URL     relay to announce to, e.g. http://127.0.0.1:8787 (optional)
  *   MARKET_HOST_URL      URL the relay should use to reach this host
@@ -14,7 +15,7 @@
  *   PORT                 default 8788
  */
 import { Keypair, StrKey } from '@stellar/stellar-sdk'
-import { AUTH_HEADER, envInt, envOr, MarketContract, requireEnv, rpcServer, signRequest, xlmToStroops } from '../../../packages/core/src/index.ts'
+import { AUTH_HEADER, envInt, envOr, MarketContract, requireEnv, rpcServer, signRequest } from '../../../packages/core/src/index.ts'
 import { keepAnnounced } from './announce.ts'
 import { startHost } from './run.ts'
 
@@ -27,7 +28,7 @@ const { url, stop } = await startHost({
   key,
   relayKey,
   market: new MarketContract(rpcServer(), requireEnv('MARKET_CONTRACT')),
-  price: xlmToStroops(envOr('MARKET_HOST_PRICE', '0.005')),
+  price: envOr('MARKET_HOST_PRICE', '0.005'),
   port: envInt('PORT', 8788, { min: 1, max: 65_535 }),
   model: envOr('MARKET_HOST_MODEL', ''),
   maxJobs: envInt('MARKET_HOST_MAX_JOBS', 4, { min: 1 }),

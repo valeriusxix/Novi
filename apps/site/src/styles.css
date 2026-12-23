@@ -114,6 +114,8 @@ td.mono, td:first-child { color: var(--text); }
 .row-link { display: block; padding: 8px 0; font-variant-numeric: tabular-nums; }
 .bids { display: flex; gap: 4px; }
 .empty { margin-top: 24px; padding: 24px 0; border-top: 1px solid var(--line); }
+.log td { width: 1%; }
+.log td:nth-child(2) { width: 98%; white-space: normal; }
 .who td { white-space: normal; min-width: 176px; }
 .who th[scope] { color: var(--text); font-weight: 400; }
 .seen { display: flex; align-items: center; gap: 10px; }

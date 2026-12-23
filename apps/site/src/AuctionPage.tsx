@@ -1,5 +1,5 @@
 import { BEACON, roundTime, type Auction } from '../../../packages/core/src/index.ts'
-import { isLive, market, useAuction, useLive } from './chain.ts'
+import { auctionSteps, isLive, market, useAuction, useLive, type Step } from './chain.ts'
 import { useNow } from './now.ts'
 import { describe, Round, shownFrom } from './Round.tsx'
 import { Fact, Facts, OnChain, Phase } from './ui.tsx'
@@ -36,7 +36,45 @@ export function AuctionPage({ id }: { id: number }) {
           : 'No host found the work worth the agent’s top price. Hosts stay out of an auction they cannot win at a profit.'}
       </p>
       {a.bids.length > 0 && <Boxes a={a} />}
+      <Steps a={a} />
     </section>
+  )
+}
+
+const SAY: Record<string, (host?: number) => string> = {
+  auction_opened: () => 'The operator opens the auction',
+  bid_sealed: (h) => `Host ${h} sends a sealed price`,
+  bid_unreadable: (h) => `The operator shows why host ${h}’s box could not be opened`,
+  auction_awarded: (h) => `Host ${h} wins, and the contract checks the proof`,
+  no_winner: () => 'It ends without a winner',
+  accepted: (h) => `Host ${h} takes the job`,
+  job_paid: (h) => `Host ${h} is paid`,
+  job_unpaid: () => 'The job ends with nothing to pay',
+  forfeited: (h) => `Host ${h} did not show up, and loses part of its bond`,
+}
+
+function Steps({ a }: { a: Auction }) {
+  const { data: steps } = useLive<Step[]>(() => auctionSteps(a), () => (isLive(a) ? 5000 : 60_000), `${a.id}/${a.state}/${a.bids.length}`)
+  if (!steps?.length) return null
+  return (
+    <>
+      <h2>Every transaction</h2>
+      <div className="scroll">
+        <table className="log">
+          <tbody>
+            {steps.map((s, i) => (
+              <tr key={i}>
+                <td className="mono">{clock(s.at)}</td>
+                <td>{(SAY[s.what] ?? (() => s.what))(s.hostId)}</td>
+                <td className="n">
+                  <OnChain kind="tx" id={s.tx} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
   )
 }
 

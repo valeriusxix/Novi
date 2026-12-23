@@ -25,13 +25,10 @@ import {
 } from '../packages/core/src/index.ts'
 import { key, load, logTx, save } from './lib/state.ts'
 
-const DEMO_HOSTS = [
-  { hardware: 'Demo host (attestation mocked)', price: '0.004' },
-  { hardware: 'Demo host (attestation mocked)', price: '0.005' },
-  { hardware: 'Demo host (attestation mocked)', price: '0.0062' },
-  { hardware: 'Demo host (attestation mocked)', price: '0.0075' },
-  { hardware: 'Demo host (attestation mocked)', price: '0.009' },
-]
+/** Each is the best at something, as machines are, so it depends on the job who wins. */
+const DEMO_HOSTS = ['primes=0.004,hash=0.0085,generate=0.009', 'primes=0.005,hash=0.005,generate=0.0065', 'primes=0.0062,hash=0.0042,generate=0.008', 'primes=0.0075,hash=0.0061,generate=0.0055', 'primes=0.009,hash=0.007,generate=0.0045'].map(
+  (price) => ({ hardware: 'Demo host (attestation mocked)', price }),
+)
 /** What a host that wins and does not show up loses. */
 const STAKE = xlmToStroops('5')
 const BOND = xlmToStroops('20')
