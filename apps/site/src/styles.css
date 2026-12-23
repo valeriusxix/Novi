@@ -52,9 +52,14 @@ a:hover { text-decoration-color: currentColor; }
 }
 .top a { text-decoration: none; }
 .name { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 500; }
-.top nav { display: flex; gap: 24px; margin-left: auto; }
+.top .links { display: flex; gap: 24px; margin-left: auto; }
 .top nav a { color: var(--soft); transition: color 140ms var(--ease); }
 .top nav a:hover { color: var(--text); }
+.menu { display: none; }
+.menu summary { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; color: var(--text); cursor: pointer; list-style: none; }
+.menu summary::-webkit-details-marker { display: none; }
+.menu nav { position: absolute; top: 60px; right: 20px; display: grid; min-width: 200px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); }
+.menu nav a { padding: 8px 12px; }
 main > section { max-width: 1280px; margin: 0 auto; padding: 0 32px; }
 main > section + section { margin-top: 120px; }
 footer {
@@ -178,7 +183,8 @@ small { display: block; color: var(--faint); font-size: 13px; line-height: 20px;
 
 @media (max-width: 960px) {
   .top { gap: 16px; padding: 0 20px; }
-  .top nav { display: none; }
+  .top .links { display: none; }
+  .menu { display: block; margin-right: -8px; }
   .top .button { margin-left: auto; }
   main > section { padding: 0 20px; }
   main > section + section { margin-top: 88px; }

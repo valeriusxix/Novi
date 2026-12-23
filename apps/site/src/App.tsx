@@ -42,7 +42,7 @@ export function App() {
           </svg>
           {NAME}
         </a>
-        <nav>
+        <nav className="links">
           {LINKS.map(([href, text]) => (
             <a key={href} href={href}>
               {text}
@@ -52,6 +52,20 @@ export function App() {
         <a className="button small" href="#/rent">
           Rent compute
         </a>
+        <details className="menu" key={page} onClick={(e) => (e.target as HTMLElement).tagName === 'A' && e.currentTarget.removeAttribute('open')}>
+          <summary aria-label="Menu">
+            <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+              <path d="M3 7h14M3 13h14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+          </summary>
+          <nav>
+            {LINKS.map(([href, text]) => (
+              <a key={href} href={href}>
+                {text}
+              </a>
+            ))}
+          </nav>
+        </details>
       </header>
       <main>
         {auction ? <AuctionPage key={auction} id={Number(auction)} /> : page === '/rent' ? <RentPage /> : page === '/receipts' ? <ReceiptsPage /> : <MarketPage />}
