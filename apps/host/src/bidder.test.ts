@@ -165,3 +165,52 @@ describe('winning', () => {
     expect(bidder.expecting).toBe(0)
   })
 })
+
+describe('being paid', () => {
+  const MINUTE = 60_000
+
+  it('goes on bidding for a relay that pays for every second', async () => {
+    const { bidder, open, award, auctions, sent } = start()
+    const id = open()
+    award(id)
+    void bidder.ranFor(id, 4)
+    await wait(MINUTE)
+    Object.assign(auctions[id], { state: 'paid', seconds: 4 })
+    await wait(15 * MINUTE)
+    bidder.hint(open())
+    await wait(10)
+    expect(sent).toEqual(['bid 1 as 3'])
+  })
+
+  it('stops for one that is late, until it has paid', async () => {
+    const { bidder, open, award, auctions, sent } = start()
+    const id = open()
+    award(id)
+    void bidder.ranFor(id, 4)
+    await wait(11 * MINUTE)
+    bidder.hint(open())
+    await wait(10)
+    expect(sent).toEqual([])
+    Object.assign(auctions[id], { state: 'paid', seconds: 4 })
+    await wait(MINUTE)
+    bidder.hint(open())
+    await wait(10)
+    expect(sent).toEqual(['bid 2 as 3'])
+  })
+
+  it('stops for good for one that pays for fewer seconds than ran, or says there was nothing to pay', async () => {
+    for (const end of [{ state: 'paid', seconds: 3 }, { state: 'unpaid', seconds: 0 }] as const) {
+      const { bidder, open, award, auctions, sent } = start()
+      const id = open()
+      Object.assign(award(id), end)
+      void bidder.ranFor(id, 4)
+      await wait(MINUTE)
+      auctions[id].seconds = 4 // too late: it can be paid only once
+      await wait(MINUTE)
+      bidder.hint(open())
+      await wait(10)
+      expect(sent).toEqual([])
+      vi.useRealTimers()
+    }
+  })
+})

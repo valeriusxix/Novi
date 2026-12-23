@@ -14,10 +14,10 @@ import {
 } from '../../../packages/core/src/index.ts'
 import type { JobSpec } from '../../../packages/core/src/index.ts'
 import type { Bidder } from './bidder.ts'
-import { HostError, type Host } from './host.ts'
+import { HostError, type Host, type HostJob } from './host.ts'
 
 /** HTTP front for a Host. Only requests the relay signed for this host are served (plus GET /info). */
-export function hostHttp(host: Host, relayKey: string, bidder: Pick<Bidder, 'hint' | 'claim'>): Server {
+export function hostHttp(host: Host, relayKey: string, bidder: Pick<Bidder, 'hint' | 'claim' | 'ranFor'>): Server {
   const replay = new ReplayGuard()
   const self = host.key.publicKey()
 
@@ -64,8 +64,10 @@ export function hostHttp(host: Host, relayKey: string, bidder: Pick<Bidder, 'hin
     if (method === 'POST' && path === '/jobs') {
       const spec = data.spec as JobSpec // checked by `start`
       const hash = jobHash(spec, String(data.salt))
-      await bidder.claim(Number(data.auction), hash)
-      return host.view(host.start(String(data.jobId), spec, hash, Number(data.paidSeconds)))
+      const auction = Number(data.auction)
+      await bidder.claim(auction, hash)
+      const ended = (job: HostJob) => job.state !== 'failed' && void bidder.ranFor(auction, job.paidSeconds)
+      return host.view(host.start(String(data.jobId), spec, hash, Number(data.paidSeconds), ended))
     }
     const m = path.match(/^\/jobs\/([\w-]+)(\/pay)?$/)
     if (m && method === 'POST' && m[2]) return host.view(host.pay(m[1], Number(data.paidSeconds)))

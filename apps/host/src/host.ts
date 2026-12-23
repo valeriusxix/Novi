@@ -22,6 +22,7 @@ export interface HostJob {
   sig?: string
   error?: string
   worker?: ChildProcess
+  onEnd?: (job: HostJob) => void
 }
 
 export interface HostOptions {
@@ -99,7 +100,7 @@ export class Host {
     return this.model ? ['primes', 'hash', 'generate'] : ['primes', 'hash']
   }
 
-  start(jobId: string, spec: JobSpec, jobHash: string, paidSeconds: number): HostJob {
+  start(jobId: string, spec: JobSpec, jobHash: string, paidSeconds: number, onEnd?: (job: HostJob) => void): HostJob {
     const err = validateJob(spec)
     if (err) throw new HostError(400, err)
     if (this.jobs.has(jobId)) throw new HostError(409, 'job already exists')
@@ -107,7 +108,7 @@ export class Host {
     if (!this.kinds.includes(spec.kind)) throw new HostError(400, `this host does not run ${spec.kind} jobs`)
     if (this.running >= this.maxJobs) throw new HostError(503, 'this host is busy with other jobs')
     this.forgetOld()
-    const job: HostJob = { jobId, jobHash, startedAt: this.now(), paidSeconds, state: 'running' }
+    const job: HostJob = { jobId, jobHash, startedAt: this.now(), paidSeconds, state: 'running', onEnd }
     const worker = runner(spec, this.model)
     job.worker = worker
     const fail = (error: string) => {
@@ -133,6 +134,7 @@ export class Host {
     job.error = error
     job.endedAt = this.now()
     job.worker = undefined
+    job.onEnd?.(job)
   }
 
   /** Jobs running right now. */

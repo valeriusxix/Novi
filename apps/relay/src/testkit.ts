@@ -310,7 +310,7 @@ export async function startJob(relay: Relay, channel: string, signer: string | n
 }
 
 /** For a host in tests that are not about bidding: it takes any job. */
-export const NO_BIDDER = { hint: () => undefined, claim: async () => undefined }
+export const NO_BIDDER = { hint: () => undefined, ranFor: async () => undefined, claim: async () => undefined }
 
 export const voucher = (key: Keypair, channel: string, amount: bigint) => signCommitment(key, channel, amount, TESTNET.passphrase)
 

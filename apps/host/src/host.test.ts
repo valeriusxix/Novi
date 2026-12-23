@@ -96,7 +96,7 @@ describe('requests', () => {
       if (auction !== 7) throw new HostError(403, 'this host has not won that auction')
       claimed.push([auction, hash])
     }
-    const server = hostHttp(host, relay.publicKey(), { hint: () => undefined, claim })
+    const server = hostHttp(host, relay.publicKey(), { hint: () => undefined, ranFor: async () => undefined, claim })
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
     const call = async (method: string, path: string, data?: unknown) => {

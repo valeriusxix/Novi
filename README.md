@@ -34,7 +34,7 @@ What this does not hide: with few renters, someone who watches the chain can try
 
 ## What you have to trust, and what is mocked
 
-- **The relay** is one party. It sees job contents, and all prices once bidding is over. It can refuse to serve you or leave an auction without a winner, but it cannot pick the winner, change a price, read a bid early, or charge an agent for more than it signed for. A host has to trust it to report how many seconds ran, and sees on chain after each job whether it did.
+- **The relay** is one party. It sees job contents, and all prices once bidding is over. It can refuse to serve you or leave an auction without a winner, but it cannot pick the winner, change a price, read a bid early, or charge an agent for more than it signed for. It could keep a host's pay for a job. Hosts check on chain that they were paid for every second and stop bidding for a relay that does not pay, so it could do that to each host once.
 - **A bid the relay cannot open** is left out. To do that the relay has to publish the secret it shares with that box, with a proof that it is the right one. Together with the beacon's signature, anyone can then try the box for themselves. The contract stores this evidence but does not judge it.
 - **The proof's setup** was made once, by one machine (`zk/setup`). Whoever kept its secret numbers could forge a proof. They were thrown away, but you only have our word for it. A real launch needs a setup ceremony with many people.
 - **Hardware attestation is mocked.** An admin key marks demo hosts as verified. In production that would follow a check of the hardware.
