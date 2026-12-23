@@ -82,10 +82,13 @@ export function stroopsToXlm(stroops: bigint): string {
   return `${neg ? '-' : ''}${whole}${frac ? '.' + frac : ''}`
 }
 
+/** Explorers know nothing of a network on this machine. */
+const isLocal = /^http:\/\/(127\.0\.0\.1|localhost)\b/.test(TESTNET.rpcUrl)
+
 export function txLink(hash: string): string {
-  return `${TESTNET.explorer}/tx/${hash}`
+  return isLocal ? `local transaction ${hash}` : `${TESTNET.explorer}/tx/${hash}`
 }
 
 export function contractLink(id: string): string {
-  return `${TESTNET.explorer}/contract/${id}`
+  return isLocal ? 'on the local network' : `${TESTNET.explorer}/contract/${id}`
 }

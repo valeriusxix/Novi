@@ -248,7 +248,7 @@ impl Ledger {
                         TransactionResultResult::TxSuccess(vec![result].try_into().unwrap())
                     }
                     Err((result, why)) => {
-                        eprintln!("transaction {} failed: {why}", hex(&hash));
+                        eprintln!("transaction {} failed: {}", hex(&hash), why.lines().next().unwrap_or_default());
                         self.entries = before;
                         TransactionResultResult::TxFailed(vec![result].try_into().unwrap())
                     }

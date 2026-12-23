@@ -108,32 +108,31 @@ export class Bidder {
     try {
       await this.send(() => market.bid(key, id, hostId, sealed))
       this.log(`auction ${id}: sent a sealed price`)
-      await this.awaitOutcome(id, hostId, opensAt)
+      const over = await this.outcome(id, opensAt)
+      if (over?.winner !== hostId || over.state !== 'awarded') return
+      this.log(`auction ${id}: won it`)
+      if (!this.claimed.has(id)) this.expectJob(over)
     } finally {
       this.hoping.delete(id)
     }
+    // Say on chain that this host does the job. If that is not there in time, it loses its stake.
+    await this.send(() => market.accept(key, id))
   }
 
-  private async awaitOutcome(id: number, hostId: number, opensAt: number): Promise<void> {
+  /** Wait until an auction is awarded. Undefined if that takes too long. */
+  private async outcome(id: number, opensAt: number): Promise<Auction | undefined> {
     await pause(opensAt - Date.now())
     while (Date.now() < opensAt + GIVE_UP_MS) {
       const auction = await this.opts.market.auction(id).catch(() => undefined)
-      if (auction && auction.state !== 'open') {
-        if (auction.winner === hostId) await this.confirm(auction)
-        return
-      }
+      if (auction && auction.state !== 'open') return auction
       await pause(LOOK_MS)
     }
   }
 
-  /** This host has won: say on chain that it will do the job. */
-  private async confirm(auction: Auction): Promise<void> {
-    if (auction.state !== 'awarded') return
+  /** Keep room for the job of an auction that was won, for as long as the renter has to start it. */
+  private expectJob(auction: Auction): void {
     this.won.set(auction.id, auction)
-    // If the renter never comes, make room for others again.
     setTimeout(() => this.won.delete(auction.id), Math.max(0, auction.acceptBy! * 1000 - Date.now())).unref()
-    this.log(`auction ${auction.id}: won it`)
-    await this.send(() => this.opts.market.accept(this.opts.key, auction.id))
   }
 
   /**
@@ -146,7 +145,9 @@ export class Bidder {
     if (this.claimed.has(id)) throw new HostError(409, 'the job of that auction has come already')
     if (auction.winner !== hostId || (auction.state !== 'awarded' && auction.state !== 'accepted')) throw new HostError(403, 'this host has not won that auction')
     if (auction.job !== jobHash) throw new HostError(400, 'that is not the job that was auctioned')
+    // From here on it counts as running.
     this.won.delete(id)
+    this.hoping.delete(id)
     remember(this.claimed, id)
   }
 

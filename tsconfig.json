@@ -4,8 +4,5 @@
     "packages/*/src",
     "apps/*/src",
     "scripts"
-  ],
-  "exclude": [
-    "apps/dashboard"
   ]
 }

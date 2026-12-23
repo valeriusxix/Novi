@@ -2,7 +2,7 @@
   "name": "cella-market",
   "private": true,
   "version": "0.1.0",
-  "description": "Private, pay-per-second compute rental for AI agents on Stellar",
+  "description": "A private market for compute on Stellar: hosts send sealed bids, agents pay by the second",
   "license": "MIT",
   "type": "module",
   "workspaces": [
@@ -14,20 +14,19 @@
   },
   "scripts": {
     "start": "exec node --import tsx apps/relay/src/serve.ts",
+    "local": "tsx scripts/local.ts",
     "build:contracts": "tsx scripts/build-contracts.ts",
-    "test:contracts": "cd contracts && cargo test",
-    "test": "npm run test --workspaces --if-present",
-    "typecheck": "tsc -p tsconfig.json && tsc -p apps/dashboard",
-    "testnet:setup": "tsx scripts/testnet-setup.ts",
-    "testnet:channel": "tsx scripts/channel-test.ts",
+    "build:prover": "tsx scripts/build-prover.ts",
     "build:fund": "cargo build --release --manifest-path tools/private-fund/Cargo.toml",
-    "testnet:private-fund": "tsx scripts/private-fund.ts",
+    "test:contracts": "cd contracts && cargo test",
+    "test:circuit": "cd zk && cargo test --release -p auction-circuit",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "tsc -p tsconfig.json",
+    "testnet:setup": "tsx scripts/setup.ts",
     "testnet:e2e": "tsx scripts/e2e.ts",
     "relay": "node --import tsx apps/relay/src/main.ts",
     "host": "node --import tsx apps/host/src/main.ts",
-    "mcp": "node packages/mcp/bin/market-mcp.mjs",
-    "dashboard": "npm run dev -w @market/dashboard",
-    "build:dashboard": "npm run build -w @market/dashboard"
+    "mcp": "node packages/mcp/bin/market-mcp.mjs"
   },
   "dependencies": {
     "tsx": "^4.19.0"
