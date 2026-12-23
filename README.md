@@ -25,7 +25,7 @@ And when it goes wrong:
 
 | | |
 |---|---|
-| The winner misses the deadline it named | It loses its deposit: half to the client, half destroyed, so that nobody profits from posting jobs that cannot be done. It counts twice in its rating, and three of them shut a host out for 30 days. The next best bid takes over, if its host said it would stand by |
+| The winner misses the deadline it named | It loses its deposit: half to the client, half destroyed, so that nobody profits from posting jobs that cannot be done. It counts twice in its rating, and three of them, with no good jobs to make up for it, shut a host out for 30 days. The next best bid takes over, if its host said it would stand by |
 | The winner cannot do it after all | It can hand the job back within a tenth of its time (at least a minute). It keeps the deposit, and it shows in its record |
 | The client rejects the result | It puts up a deposit as large as the host's. A judge decides who loses theirs. If the judge is silent for three days, the price is split |
 | Nobody bids, or every bid is over the budget | The client has its money back |
@@ -55,8 +55,9 @@ The sealed budget and bids are Poseidon commitments, and the award is a BN254 pr
 
 ## What you have to trust, and what is mocked
 
-- **The operator** is one party. It can read jobs, and all bids once bidding is over. It can refuse to serve you, or call off a job after bidding. It cannot open anything early, pick another winner, change a price or take money. With x402 money it can only say what the payment was for, or send it back. If it stops halfway through a payment it finds it again when it starts.
-- **A bid that does not open** is left out. For that the operator has to publish the secret it shares with that box, with a proof that it is the right one, so that anyone can try the box for themselves. The contract keeps this evidence but does not judge it.
+- **The operator** is one party. It can read jobs, and all bids once bidding is over. It can refuse to serve you, or call off a job after bidding. It cannot open anything early, change a price, pick a winner that did not score best, or touch what is in escrow.
+- **A bid that does not open** is left out, and the operator says which one that is. It has to publish the secret it shares with that box, with a proof that it is the right one, so that anyone can try the box for themselves and catch a lie. The contract keeps this evidence but does not judge it.
+- **An x402 payment is in the operator's hands** for the seconds between arriving and becoming a job or a deposit, because x402 can only move money, not say what for. An operator could keep it. If it merely stops halfway, it finds the payment again when it starts. A client or host that would rather not rely on this sends its own transaction instead, and then the money goes nowhere but into escrow.
 - **The judge is a stand-in.** It does the work again and compares, which settles jobs with one right answer. About work in words it says nothing, and the price is split. A real market would have people here, or a vote.
 - **Hardware checks are mocked.** An admin key marks the demo hosts as verified. The market never uses that mark to pick a winner.
 - **The proof's setup** was made once, by one machine (`zk/setup`). Whoever kept its secret numbers could forge a proof. They were thrown away, but you only have our word for it. A real launch needs a ceremony with many people.

@@ -34,6 +34,7 @@ async function openBrowser() {
   const { sessionId } = await until('the browser', () => call<{ sessionId: string }>('POST', '/session', { capabilities }))
   const at = `/session/${sessionId}`
   closeBrowser = () => call('DELETE', at)
+  await call('POST', `${at}/window/rect`, { width: 1440, height: 960 })
   return {
     go: (path: string) => call('POST', `${at}/url`, { url: `http://localhost:${SITE}/${path}` }),
     js: <T>(script: string) => call<T>('POST', `${at}/execute/sync`, { script, args: [] }),
@@ -81,6 +82,7 @@ async function main() {
 
   console.log('Post a job for the demo hosts')
   await page.go('#/post')
+  await see(/Seal and post it/)
   await page.picture('post')
   await press('Seal and post it')
   const machines = await atJob()
@@ -114,6 +116,8 @@ async function main() {
   await swap('v.client = v.away; delete v.away')
   await page.go('')
   await page.go(machines)
+  await see(/Bidding|bids? /)
+  await sleep(2000)
   await page.picture('bidding')
   await see(/The result is in[\s\S]*"primes": 11078937/, 180)
   await sleep(2000)

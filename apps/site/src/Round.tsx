@@ -43,8 +43,8 @@ export function shownFrom(j: Job, now: number): Shown {
     return { bids, middle: { big: 'No winner', small: small ?? '' } }
   }
   const [lit, caption] = {
-    working: [0.42, 'is at work'],
-    delivered: [0.72, 'has delivered'],
+    working: [0.55, 'is at work'],
+    delivered: [0.78, 'has delivered'],
     disputed: [0.3, 'is before the judge'],
     paid: [1, 'did it and was paid'],
     refunded: [0.12, 'got it wrong'],
