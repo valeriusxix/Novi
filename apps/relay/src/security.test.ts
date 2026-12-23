@@ -38,6 +38,7 @@ import {
   makeRelay,
   newChannel,
   NO_BIDDER,
+  ORDER,
   PRICE,
   RELAY,
   relayKey,
@@ -354,7 +355,7 @@ describe('finding 9: a signed request is accepted once', () => {
     const { relay, open } = await makeRelay({ current: honestHost(paid) })
     const url = await listen(relayHttp(relay))
     const { id, key } = open()
-    const body = JSON.stringify({ channel: id, spec: SPEC })
+    const body = JSON.stringify({ channel: id, ...ORDER })
     const headers = { 'content-type': 'application/json', [AUTH_HEADER]: signRequest(key, RELAY, 'POST', '/jobs', body) }
     const first = await fetch(`${url}/jobs`, { method: 'POST', headers, body })
     expect(first.status).toBe(200)
@@ -512,7 +513,7 @@ describe('review 2, finding 1: a re-encoded copy of a request is still a replay'
     const { relay, open } = await makeRelay({ current: honestHost(new Map()) })
     const url = await listen(relayHttp(relay))
     const { id, key: ck } = open()
-    const body = JSON.stringify({ channel: id, spec: SPEC })
+    const body = JSON.stringify({ channel: id, ...ORDER })
     const h = signRequest(ck, RELAY, 'POST', '/jobs', body)
     const send = (header: string) => fetch(`${url}/jobs`, { method: 'POST', headers: { [AUTH_HEADER]: header }, body }).then((r) => r.status)
     expect(await send(h)).toBe(200)
@@ -739,7 +740,7 @@ describe('review 2, finding 9: a signed request only works for the party it was 
     const { relay, open } = await makeRelay({ current: honestHost(new Map()) })
     const url = await listen(relayHttp(relay))
     const { id, key } = open()
-    const body = JSON.stringify({ channel: id, spec: SPEC })
+    const body = JSON.stringify({ channel: id, ...ORDER })
     const other = signRequest(key, Keypair.random().publicKey(), 'POST', '/jobs', body)
     expect((await fetch(`${url}/jobs`, { method: 'POST', headers: { [AUTH_HEADER]: other }, body })).status).toBe(401)
   })

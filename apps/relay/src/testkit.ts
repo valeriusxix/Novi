@@ -65,13 +65,20 @@ export const AUCTIONS: RelayOptions['auctions'] = {
   },
 }
 
+/** A bid on the fake chain. A broken one cannot be opened. */
+export interface FakeBid {
+  hostId: number
+  price: bigint
+  broken?: boolean
+}
+
 const sealedBids = new Map<string, SealedBid>()
-/** A bid of 1 stroop, which wins at any maximum. The same one is used again for the same auction id, because sealing takes a while. */
-function bidIn(auction: number, hostId: number): SealedBid {
-  const id = `${auction}:${hostId}`
-  const bid = sealedBids.get(id) ?? sealBid(1n, { tag: auctionTag(MARKET, auction), hostId, round: ROUND }, { relay: sealKey.publicKey, beacon: beacon.info() })
+/** Seal a bid for real. The same one is used again for the same auction id, because sealing takes a while. */
+function seal(auction: number, { hostId, price, broken }: FakeBid): SealedBid {
+  const id = `${auction}:${hostId}:${price}`
+  const bid = sealedBids.get(id) ?? sealBid(price, { tag: auctionTag(MARKET, auction), hostId, round: ROUND }, { relay: sealKey.publicKey, beacon: beacon.info() })
   sealedBids.set(id, bid)
-  return bid
+  return broken ? { ...bid, box: bid.box.map((b) => b ^ 1) } : bid
 }
 
 export const CHANNEL_WASM = 'cd'.repeat(32)
@@ -97,6 +104,11 @@ export function fakeChain() {
   const anchors = new Map<string, AnchorInfo & { ledger: number }>()
   const calls: string[] = []
   const auctions: Auction[] = []
+  /** What is bid in every auction that opens from now on. At first, host 0 asks for 1 stroop. */
+  const bids: FakeBid[] = [{ hostId: 0, price: 1n }]
+  const boxes = new Map<string, Uint8Array>()
+  /** Whether a host that wins confirms, which it then does at once. */
+  const behaviour = { accepts: true }
   let reads = 0
   let hostReads = 0
   const chain: RelayChain = {
@@ -126,8 +138,12 @@ export function fakeChain() {
     async openAuction({ kind, job, maxPrice, maxSeconds }) {
       const id = auctions.length
       const now = Math.floor(Date.now() / 1000)
-      const bids = [{ hostId: 0, commitment: bidIn(id, 0).commitment, unreadable: false }]
-      auctions.push({ id, state: 'open', kind, job, maxPrice, maxSeconds, openedAt: now, closesAt: now, round: ROUND, bids, seconds: 0 })
+      const sent = bids.map((bid) => {
+        const { commitment, box } = seal(id, bid)
+        boxes.set(`${id}:${bid.hostId}`, box)
+        return { hostId: bid.hostId, commitment, unreadable: false }
+      })
+      auctions.push({ id, state: 'open', kind, job, maxPrice, maxSeconds, openedAt: now, closesAt: now, round: ROUND, bids: sent, seconds: 0 })
       return { id, hash: 'tx' }
     },
     async auction(id) {
@@ -138,14 +154,14 @@ export function fakeChain() {
       return auctions.slice(-n).reverse()
     },
     async sealed(id, hostId) {
-      return bidIn(id, hostId).box
+      return boxes.get(`${id}:${hostId}`)
     },
-    async award(id, { winner, price }) {
+    async award(id, { winner, price, unreadable }) {
       const a = auctions[id]
       if (a.state !== 'open') throw new TxRejectedError('wrong state')
-      // The host confirms right away.
+      for (const { slot } of unreadable) a.bids[slot].unreadable = true
       if (winner === undefined) a.state = 'no-winner'
-      else Object.assign(a, { state: 'accepted', winner: a.bids[winner].hostId, price, acceptBy: a.closesAt + 120 })
+      else Object.assign(a, { state: behaviour.accepts ? 'accepted' : 'awarded', winner: a.bids[winner].hostId, price, acceptBy: a.closesAt + 120 })
       return 'tx'
     },
     async complete(id, seconds) {
@@ -202,7 +218,7 @@ export function fakeChain() {
     cfgs.set(id, { key, refundWaitingPeriod: 120, withdrawn: 0n, deposited: xlmToStroops('1'), wasmHash: CHANNEL_WASM, ...over })
     return { id, key, cfg: cfgs.get(id)!, market }
   }
-  return { chain, market, calls, open, anchors, auctions, reads: () => reads, hostReads: () => hostReads }
+  return { chain, market, calls, open, anchors, auctions, bids, behaviour, reads: () => reads, hostReads: () => hostReads }
 }
 
 export type HostReply = { status?: number; json?: unknown; hang?: boolean }
@@ -280,7 +296,7 @@ export async function makeRelay(script: { current: HostScript }, opts: Partial<R
   })
   await relay.load()
   await relay.announce(hostKey.publicKey(), HOST_URL)
-  return { relay, ...fc }
+  return { ...fc, relay }
 }
 
 /** Ask for a job, and wait until its auction is over. */

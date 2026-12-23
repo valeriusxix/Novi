@@ -1,13 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, statSync } from 'node:fs'
 import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Keypair } from '@stellar/stellar-sdk'
 import { afterEach, describe, expect, it } from 'vitest'
-import { signRequest } from '../../../packages/core/src/index.ts'
-import { CHANNEL_WASM, newChannel, sleep } from './testkit.ts'
+import { CHANNEL_WASM, signRequest } from '../../../packages/core/src/index.ts'
+import { newChannel, sleep } from './testkit.ts'
 
 /** The programs as a service manager starts and stops them: real processes, with no blockchain to reach. */
 

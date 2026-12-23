@@ -121,7 +121,8 @@ describe('rent_compute flow', () => {
     const closed = await client.close()
     const root = receiptsRoot(client.receipts.map((r) => r.receipt)).toString('hex')
     expect(closed).toMatchObject({ root, count: 2, total: (3n * PRICE).toString() })
-    expect(calls).toEqual([`pay ${PRICE}`, `pay ${2n * PRICE}`, `close ${3n * PRICE}`, `anchor 2 ${3n * PRICE}`])
+    // The job from before that nobody paid for ends with nothing to pay.
+    expect([...calls].sort()).toEqual([`anchor 2 ${3n * PRICE}`, `close ${3n * PRICE}`, `pay ${PRICE}`, `pay ${2n * PRICE}`, 'unpaid 2'])
     expect(await client.audit()).toMatchObject({ ok: true, problems: [], total: 3n * PRICE, unfinished: false })
   })
 

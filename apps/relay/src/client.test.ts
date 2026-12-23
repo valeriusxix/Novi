@@ -69,7 +69,7 @@ describe('finding 10: a passing network problem does not end a session', () => {
     refusals = Infinity
     bodies.length = 0
     await expect(client(url, open()).rentCompute(SPEC, { maxSpend: '0.01' })).rejects.toThrow(/401/)
-    expect(bodies.filter((b) => b.startsWith('POST'))).toHaveLength(2)
+    expect(bodies.filter((b) => !b.includes('/info'))).toHaveLength(2)
   })
 
   it('says so at once when the address is not a relay', async () => {

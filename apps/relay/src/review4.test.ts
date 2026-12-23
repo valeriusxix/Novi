@@ -182,7 +182,7 @@ describe('finding 5: a failed job costs nothing', () => {
     const next = await job(relay, c)
     expect(next).toMatchObject({ state: 'done', cumulative: (2n * PRICE).toString() })
     await relay.close(c.id, c.key.publicKey())
-    expect(calls).toEqual([`pay ${PRICE}`, `pay ${PRICE}`, `close ${2n * PRICE}`, `anchor 2 ${2n * PRICE}`])
+    expect(calls).toEqual([`pay ${PRICE}`, 'unpaid 1', `pay ${PRICE}`, `close ${2n * PRICE}`, `anchor 2 ${2n * PRICE}`])
   })
 
   it('still charges what was already collected on chain because the payer was closing', async () => {
