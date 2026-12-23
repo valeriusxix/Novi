@@ -297,6 +297,7 @@ async function main(): Promise<void> {
   if (MODEL) await sleep(20_000) // so that every host has loaded it
 
   const heldBefore = await market.held()
+  const before = s.txs.length
   // They do not get in each other's way: a market has many jobs at once.
   await Promise.all([direct(), overX402(), missed(), wrong(), broken(), silent(), agents()])
 
@@ -308,6 +309,12 @@ async function main(): Promise<void> {
   check('and some of it is gone for good: fees, and what was slashed', held.sunk > heldBefore.sunk, held)
   const settled = jobs.every((j) => isOver(j.state)) && hosts.every((h) => h.locked === 0n)
   check('no job is open and no deposit locked', settled, { jobs: jobs.map((j) => j.state), locked: hosts.map((h) => h.locked) })
+
+  console.log('\nWhat some of it cost in network fees')
+  for (const { label, hash } of s.txs.slice(before)) {
+    const tx = await server.getTransaction(hash)
+    if (tx.status === 'SUCCESS') console.log(`  ${stroopsToXlm(BigInt(tx.resultXdr.feeCharged)).padEnd(10)} XLM  ${label}`)
+  }
 
   const write = (name: string, data: unknown) => writeFileSync(new URL(`${name}.json`, OUT), JSON.stringify(data, (_k, v) => (typeof v === 'bigint' ? v.toString() : v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v), 2) + '\n')
   write('summary', { at: new Date().toISOString(), market: market.id, marketLink: contractLink(market.id), stories: report, hosts, held, txs: s.txs })

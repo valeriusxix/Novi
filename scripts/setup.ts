@@ -73,6 +73,8 @@ if (s.market?.wasm !== code.wasmHash) {
   logTx(s, 'deploy the market', tx)
 }
 console.log(`  market ${s.market.id}\n    ${contractLink(s.market.id)}`)
+const kept = await new KeyCaller(admin).keep(server, s.market.id)
+if (kept) logTx(s, 'pay for a month on chain', kept.hash)
 
 console.log('Hosts')
 const market = new MarketContract(server, s.market.id)

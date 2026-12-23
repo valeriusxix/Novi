@@ -250,19 +250,24 @@ export function sendClassicOp(server: rpc.Server, signer: Keypair, op: xdr.Opera
 }
 
 /** Ledgers in about 30 days, at 5 seconds a ledger. */
-export const LEDGERS_30_DAYS = 518_400
+const LEDGERS_30_DAYS = 518_400
+/** The most to pay for keeping a contract's code on chain for another month. It goes by the size of the code. */
+const MAX_KEEP_FEE = 1_000_000_000
 
 /**
- * Keep a contract readable: extend the life of its instance and its code to
- * about 30 days from now. Entries that live longer already are left alone.
- * Anyone may pay for this; it changes nothing else.
+ * Keep a contract and its code on chain for about 30 days from now, if they
+ * would go in less than half of that. Anyone may pay for this, and it changes
+ * nothing else. Returns undefined if there is time left.
  */
-export function extendContractTtl(server: rpc.Server, signer: Keypair, contractId: string, wasmHashHex: string, extendTo = LEDGERS_30_DAYS): Promise<SentTx> {
+async function keepContract(server: rpc.Server, signer: Keypair, contractId: string): Promise<SentTx | undefined> {
   const instance = new Contract(contractId).getFootprint()
-  const code = xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: Buffer.from(wasmHashHex, 'hex') }))
-  return sendOp(server, signer, Operation.extendFootprintTtl({ extendTo }), {
-    sorobanData: new SorobanDataBuilder().setReadOnly([instance, code]).build(),
-  })
+  const { entries, latestLedger } = await server.getLedgerEntries(instance)
+  const held = entries[0]?.val.type === 'contractData' ? entries[0].val.contractData.val : undefined
+  if (held?.type !== 'scvContractInstance' || held.instance.executable.type !== 'contractExecutableWasm') throw new Error(`there is no contract ${contractId}`)
+  const code = xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: held.instance.executable.wasmHash }))
+  const ends = [entries[0], ...(await server.getLedgerEntries(code)).entries].map((e) => e.liveUntilLedgerSeq ?? 0)
+  if (Math.min(...ends) - latestLedger > LEDGERS_30_DAYS / 2) return undefined
+  return sendOp(server, signer, Operation.extendFootprintTtl({ extendTo: LEDGERS_30_DAYS }), { maxFee: MAX_KEEP_FEE, sorobanData: new SorobanDataBuilder().setReadOnly([instance, code]).build() })
 }
 
 /**
@@ -371,7 +376,16 @@ export class KeyCaller implements Caller {
   }
 
   call(server: rpc.Server, contractId: string, { fn, args }: Call): Promise<SentTx> {
-    const mine = this.last.then(() => invoke(server, this.key, contractId, fn, args, { maxFee: MAX_OWN_FEE }))
+    return this.inTurn(() => invoke(server, this.key, contractId, fn, args, { maxFee: MAX_OWN_FEE }))
+  }
+
+  /** Pay for the time that a contract and its code stay on chain, if that is running out (see `keepContract`). */
+  keep(server: rpc.Server, contractId: string): Promise<SentTx | undefined> {
+    return this.inTurn(() => keepContract(server, this.key, contractId))
+  }
+
+  private inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const mine = this.last.then(work)
     this.last = mine.catch(() => undefined)
     return mine
   }

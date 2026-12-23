@@ -2,14 +2,15 @@
  * Opens the site in a real browser, as it will be served, and has two jobs done
  * there: one that the demo hosts do, and one in words, which this browser posts
  * as a client, wins as a host, delivers and approves. Works on the market that
- * the setup script made, with an operator of its own. Pictures go to .market/e2e.
+ * the setup script made, with an operator of its own. If e2e.ts ran before, it
+ * also looks at the bid that was left out there. Pictures go to .market/e2e.
  *
  *   WEBDRIVER               the driver to start (default: chromedriver, as GitHub's machines have it)
  *   WEBDRIVER_CAPABILITIES  what to ask it for, as JSON (default: Chrome without a window)
  */
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { envOr, TESTNET } from '@market/core'
+import { envOr, MarketContract, rpcServer, TESTNET } from '@market/core'
 import { ROOT, sleep, start, startMarket, stopAll, until } from './lib/processes.ts'
 import { load, settingsOf } from './lib/state.ts'
 
@@ -140,6 +141,15 @@ async function main() {
   await see(/The result is in[\s\S]*from a new side each night/, 60)
   await press('Approve and pay 1.2 XLM')
   await see(/Approved and paid/, 90)
+
+  const jobs = await new MarketContract(rpcServer(), settings.operator.MARKET_CONTRACT).recent(20)
+  const odd = jobs.find((j) => j.bids.some((b) => b.unreadable))
+  if (odd) {
+    console.log('Look at a job with a bid that was left out')
+    await page.go('')
+    await page.go(`#/job/${odd.id}`)
+    await see(/Left out: this page tried it too, and it does not open/)
+  }
 
   console.log('Look at the market')
   await page.go('')

@@ -7,7 +7,8 @@ import react from '@vitejs/plugin-react'
  * under the same rules. They also let it reach the servers that are set for this build only.
  */
 const { headers } = JSON.parse(readFileSync(new URL('../../vercel.json', import.meta.url), 'utf8')) as { headers: { headers: { key: string; value: string }[] }[] }
-const servers = ['OPERATOR', 'RPC', 'FRIENDBOT'].flatMap((s) => process.env[`VITE_MARKET_${s}_URL`] ?? []).map((url) => new URL(url).origin)
+const beacon = JSON.parse(process.env.VITE_MARKET_BEACON ?? '{"urls":[]}') as { urls: string[] }
+const servers = [...['OPERATOR', 'RPC', 'FRIENDBOT'].flatMap((s) => process.env[`VITE_MARKET_${s}_URL`] ?? []), ...beacon.urls].map((url) => new URL(url).origin)
 const forPreview = (value: string) => value.replace('connect-src ', () => ['connect-src', ...servers, ''].join(' '))
 
 export default defineConfig({

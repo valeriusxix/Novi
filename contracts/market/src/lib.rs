@@ -275,7 +275,9 @@ impl Market {
 
         let id = Self::job_count(env);
         env.storage().instance().set(&DataKey::JobCount, &(id + 1));
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        // The market's own entry, and not its code with it: that is large, and whoever happened
+        // to post on the wrong day would pay for a month of it. The operator looks after the code.
+        env.deployer().extend_ttl_for_contract_instance(env.current_contract_address(), TTL_THRESHOLD, TTL_EXTEND_TO);
         let mut hosts = Vec::new(env);
         let mut ratings = Vec::new(env);
         let mut commitments = Vec::new(env);

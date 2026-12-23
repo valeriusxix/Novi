@@ -1,8 +1,8 @@
 import { Account, Address, Asset, Keypair, nativeToScVal, Networks, Operation, rpc, SorobanDataBuilder, StrKey, TransactionBuilder, xdr, type Transaction } from '@stellar/stellar-sdk'
 import { describe, expect, it } from 'vitest'
 import {
-  extendContractTtl,
   invoke,
+  KeyCaller,
   readFrom,
   rpcServer,
   sendClassicOp,
@@ -145,18 +145,35 @@ describe('contract data', () => {
     return envelope.value.tx.ext.value
   }
 
-  it('extending a contract covers its instance and its code', async () => {
-    let built: Transaction | undefined
+  it('is kept on chain with its code, once there are less than two weeks left', async () => {
     const f = fakeRpc(['PENDING'], ['SUCCESS'])
+    const built: Transaction[] = []
+    const hash = Buffer.alloc(32, 0xab)
+    let left = 300_000
+    const instance = new xdr.ContractDataEntry({
+      ext: xdr.ExtensionPoint.v0(),
+      contract: new Address(contract).toScAddress(),
+      key: xdr.ScVal.scvLedgerKeyContractInstance(),
+      durability: xdr.ContractDataDurability.persistent,
+      val: xdr.ScVal.scvContractInstance(new xdr.ScContractInstance({ executable: xdr.ContractExecutable.contractExecutableWasm(hash), storage: null })),
+    })
     Object.assign(f.server, {
+      getLedgerEntries: async (k: xdr.LedgerKey) => ({ latestLedger: 1000, entries: [{ key: k, val: xdr.LedgerEntryData.contractData(instance), liveUntilLedgerSeq: k.type === 'contractCode' ? 1000 + left : 900_000 }] }),
       simulateTransaction: async (tx: Transaction) => {
-        built = tx
-        return { id: '1', latestLedger: 1, events: [], _parsed: true, minResourceFee: '100', transactionData: new SorobanDataBuilder(sorobanData(tx)) }
+        built.push(tx)
+        return { id: '1', latestLedger: 1, events: [], _parsed: true, minResourceFee: '250000000', transactionData: new SorobanDataBuilder(sorobanData(tx)) }
       },
     })
-    await extendContractTtl(f.server, key, contract, 'ab'.repeat(32), 1000)
-    expect(built!.operations[0]).toMatchObject({ type: 'extendFootprintTtl', extendTo: 1000 })
-    expect(sorobanData(built!).resources.footprint.readOnly.map((k) => k.type)).toEqual(['contractData', 'contractCode'])
+    const caller = new KeyCaller(key)
+    expect(await caller.keep(f.server, contract)).toBeUndefined()
+    expect(built).toEqual([])
+    left = 200_000
+    expect((await caller.keep(f.server, contract))?.hash).toBe(f.sent[0])
+    expect(built[0].operations[0]).toMatchObject({ type: 'extendFootprintTtl', extendTo: 518_400 })
+    const [first, second] = sorobanData(built[0]).resources.footprint.readOnly
+    expect(first.type).toBe('contractData')
+    expect(second.type).toBe('contractCode')
+    expect(Buffer.from(second.toXdr()).includes(hash)).toBe(true)
   })
 
   it('is never read as it was before the last thing we did', async () => {

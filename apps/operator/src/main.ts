@@ -42,7 +42,8 @@ await checkMarket(market, key, sealKey, beacon)
 
 const accounts = sponsorsOf(secret('MARKET_SPONSOR_SECRET'), envInt('MARKET_SPONSORS', 5, { min: 1, max: 50 }))
 const sponsors = new Sponsors({ accounts, feesPerDay: Number(xlmToStroops(envOr('MARKET_FEES_PER_DAY', '50'))) })
-const keeper = new Keeper({ market, caller: new KeyCaller(key), sealKey, beacon, prover: new Prover() })
+const caller = new KeyCaller(key)
+const keeper = new Keeper({ market, caller, sealKey, beacon, prover: new Prover() })
 const http = operatorHttp({
   desk: new Desk({ market, operator: key.publicKey(), sponsors, till: new Till(market, accounts), callsPerAccount: envInt('MARKET_CALLS_PER_ACCOUNT', 12, { min: 1 }) }),
   info: () => ({ market: market.id, network: TESTNET.id, operator: key.publicKey(), x402: true, jobs: keeper.active }),
@@ -54,6 +55,14 @@ const http = operatorHttp({
 
 stopOnSignal(keeper, http)
 keeper.start()
+// What is on chain is only kept for as long as somebody pays for it. The jobs see to themselves, and this to the contract.
+const stay = () =>
+  caller.keep(market.server, market.id).then(
+    (tx) => tx && console.log(`the contract is kept on chain for another month (${tx.hash})`),
+    (e) => console.error(`could not see to it that the contract is kept on chain: ${errText(e)}`),
+  )
+void stay()
+setInterval(stay, 12 * 3_600_000).unref()
 const port = envInt('PORT', 8787, { min: 1, max: 65_535 })
 const address = envFlag('MARKET_PUBLIC', onRailway) ? '0.0.0.0' : '127.0.0.1'
 await new Promise<void>((resolve, reject) => {

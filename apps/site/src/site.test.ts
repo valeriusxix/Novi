@@ -1,6 +1,7 @@
 import { Networks } from '@stellar/stellar-sdk'
 import { describe, expect, it, vi } from 'vitest'
-import type { Job } from '@market/core'
+import { BEACON, TESTNET, type Job } from '@market/core'
+import vercel from '../../../vercel.json' with { type: 'json' }
 import { shownFrom } from './Round.tsx'
 import { ago, countdown, span, standing } from './words.ts'
 
@@ -53,4 +54,12 @@ describe('the accounts that the site makes', () => {
     await expect(me.client()).rejects.toThrow('play money only')
     expect(kept).toEqual({})
   })
+})
+
+it('may call the servers that it needs, and no others', () => {
+  const policy = vercel.headers[0].headers.find((h) => h.key === 'Content-Security-Policy')!.value
+  const allowed = /connect-src 'self' ([^;]*)/.exec(policy)![1].split(' ')
+  const needed = [TESTNET.rpcUrl, TESTNET.friendbotUrl, ...BEACON.urls].map((url) => new URL(url).origin)
+  expect(allowed).toEqual(expect.arrayContaining(needed))
+  expect(allowed.every((url) => url.startsWith('https://'))).toBe(true)
 })

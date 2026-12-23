@@ -69,7 +69,8 @@ export class Beacon {
 
   constructor(
     readonly info: BeaconInfo = BEACON,
-    private fetchImpl: typeof fetch = fetch,
+    /** Not `fetch` itself: a browser refuses to run that as a method of something else. */
+    private fetchImpl: typeof fetch = (...a) => fetch(...a),
   ) {}
 
   /** Wait for a round's signature (hex). Throws if nobody has a good one within `patienceMs` of its time. */
