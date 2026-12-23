@@ -51,10 +51,10 @@ export class TxRejectedError extends Error {
     message: string,
     readonly hash?: string,
     /**
-     * Another transaction got in first: it used the account's sequence number,
-     * or changed what this one was tried out against. Worth another try.
+     * Another transaction may have got in first: it used the account's sequence
+     * number, or changed the state that this one was tried out against.
      */
-    readonly overtaken = false,
+    readonly overtaken?: 'sequence' | 'state',
   ) {
     super(message)
   }
@@ -134,7 +134,7 @@ export async function submitTx(
           const code = sent.errorResult?.result.type ?? 'unknown error'
           // Refused before it was ever queued. After an attempt that may have arrived, though, a
           // refusal can just mean "I already have it", so look for it instead of sending on.
-          if (!mayHaveArrived) throw new TxRejectedError(`the network refused the transaction: ${code}`, ref.hash, code === 'txBadSeq')
+          if (!mayHaveArrived) throw new TxRejectedError(`the network refused the transaction: ${code}`, ref.hash, code === 'txBadSeq' ? 'sequence' : undefined)
           send = false
           why = `the network refused a repeat: ${code}`
         } else why = 'the network is busy'
@@ -157,7 +157,7 @@ export async function submitTx(
         const ok = res as rpc.Api.GetSuccessfulTransactionResponse
         return { hash: ref.hash, returnValue: ok.returnValue ? scValToNative(ok.returnValue) : undefined, ledger: ok.ledger }
       }
-      if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash, true)
+      if (outcome === 'failed') throw new TxRejectedError(`transaction ${ref.hash} failed on chain`, ref.hash, 'state')
       if (outcome === 'expired') throw new TxRejectedError(`transaction ${ref.hash} expired before a ledger took it (${why})`, ref.hash)
     }
     if (Date.now() > giveUpAt) throw new TxUnknownError(ref, why)
@@ -205,7 +205,9 @@ export async function sendOp(server: rpc.Server, signer: Keypair, op: xdr.Operat
       return await submitTx(server, tx)
     } catch (e) {
       // Build it again. If the contract now refuses it, trying it out says so, and why.
-      if (!(e instanceof TxRejectedError && e.overtaken) || opts.soroban === false || attempt >= 3) throw e
+      // A classic operation does not depend on such a try-out, so if one fails on chain it would fail again.
+      const overtaken = e instanceof TxRejectedError && (e.overtaken === 'sequence' || (e.overtaken === 'state' && opts.soroban !== false))
+      if (!overtaken || attempt >= 3) throw e
       await pause(1000)
     }
   }
