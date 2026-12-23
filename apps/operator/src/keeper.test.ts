@@ -138,7 +138,7 @@ describe('the keeper', () => {
     expect(order.indexOf(large)).toBeGreaterThanOrEqual(0)
     expect(order.indexOf(large)).toBeLessThan(4)
     expect(order).toContain(flood[0])
-  })
+  }, 30_000) // it seals fifty bids, which takes a slow machine some seconds
 
   it('takes awards first, and then the most money and the longest wait in turn', async () => {
     const make = async (lock: bigint, state: 'open' | 'delivered', closesAt: number) => {

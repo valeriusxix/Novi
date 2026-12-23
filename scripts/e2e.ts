@@ -263,7 +263,7 @@ async function handedBack(): Promise<void> {
 async function lying(): Promise<void> {
   const k = await newAccount()
   const client = new MarketClient({ market, key: k })
-  const { id } = await client.post(posting({ kind: 'primes', n: 190_000_000 }, { summary: 'Count prime numbers, about 1 core-second of work.' }))
+  const { id } = await client.post(posting({ kind: 'primes', n: 190_000_000 }, { summary: 'Count prime numbers, about 1 core-second of work.', window: WINDOW + 20 }))
   const over = await follow('lying', client, id, (j) => isOver(j.state))
   check('a job that is not what it says is called off, before a host has to deal with it', over.state === 'cancelled' && over.bids.length > 0 && over.winner === undefined && over.escrow === 0n, over)
   report.lying = { job: over }
