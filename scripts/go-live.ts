@@ -1,14 +1,14 @@
 /**
  * Puts the public testnet demo online: gives the market that `testnet:setup`
- * just made, with its relay and demo host keys, to the Railway service that
- * runs apps/relay/src/serve.ts, and starts it. Run by the Go live workflow.
+ * just made, with the keys of its operator, judge and demo hosts, to the
+ * Railway service that runs apps/operator/src/serve.ts, and starts it. Run by the Go live workflow.
  *
  *   RAILWAY_TOKEN   a project token of the Railway project that deploys this repository
  *
  * Testnet keys only. They go to Railway's variables and nowhere else, and none is printed.
  */
 import railway from '../railway.json' with { type: 'json' }
-import { CHANNEL_WASM, requireEnv } from '@market/core'
+import { requireEnv } from '@market/core'
 import { until } from './lib/processes.ts'
 import { load, serverSettings } from './lib/state.ts'
 
@@ -51,9 +51,9 @@ await api('mutation($serviceId: String!, $environmentId: String!, $input: Servic
   environmentId,
   input: { startCommand: deploy.startCommand, buildCommand: build.buildCommand, healthcheckPath: deploy.healthcheckPath, healthcheckTimeout: deploy.healthcheckTimeout },
 })
-// A volume keeps the relay's vouchers, receipts and unpaid payouts across restarts. Railway allows one per service.
+// A volume keeps a note of x402 payments that are on their way across restarts. Railway allows one per service.
 await api('mutation($input: VolumeCreateInput!) { volumeCreate(input: $input) { id } }', { input: { ...at, mountPath: '/data' } }).then(
-  () => console.log('Added a disk for what the relay has to remember'),
+  () => console.log('Added a disk for payments that are on their way'),
   () => console.log('No disk added: the service most likely has one already'),
 )
 await api('mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }', {
@@ -76,18 +76,16 @@ const domain =
 await api('mutation($serviceId: String!, $environmentId: String!) { serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId) }', { serviceId, environmentId })
 console.log(`Started a deploy to https://${domain}`)
 
-const relay = await until(
-  'the relay',
+await until(
+  'the operator',
   async () => {
     const res = await fetch(`https://${domain}/info`, { signal: AbortSignal.timeout(10_000) })
-    const info = (await res.json()) as { relay?: string; market?: string; channelWasm?: string; hostsOnline?: number }
-    return info.market === settings.MARKET_CONTRACT && !!info.hostsOnline && info
+    return ((await res.json()) as { market?: string }).market === settings.MARKET_CONTRACT
   },
   600,
 )
-if (relay.channelWasm !== CHANNEL_WASM) throw new Error('The relay that answers takes another payment channel than this code')
 console.log(`
-The relay is up. For the site (apps/site/src/config.ts, and connect-src in vercel.json):
+The operator is up. For the site (apps/site/src/config.ts, and connect-src in vercel.json):
 
   market contract  ${settings.MARKET_CONTRACT}
-  relay            https://${domain}`)
+  operator         https://${domain}`)

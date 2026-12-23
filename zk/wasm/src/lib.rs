@@ -1,4 +1,4 @@
-//! The prover as WebAssembly, so the relay needs nothing but Node to run it.
+//! The prover as WebAssembly, so the operator needs nothing but Node to run it.
 //!
 //! Plain exports and a fixed byte layout instead of generated bindings; the
 //! other side is packages/prover/src/prover.ts. Numbers are highest byte first.

@@ -3,10 +3,10 @@
   "build": {
     "builder": "RAILPACK",
     "buildCommand": "npm install --omit=dev --no-audit --no-fund",
-    "watchPatterns": ["apps/relay/**", "apps/host/**", "packages/**", "package.json", "package-lock.json", "railway.json"]
+    "watchPatterns": ["apps/operator/**", "apps/host/**", "apps/judge/**", "packages/**", "package.json", "package-lock.json", "railway.json"]
   },
   "deploy": {
-    "startCommand": "node --import tsx apps/relay/src/serve.ts",
+    "startCommand": "node --import tsx apps/operator/src/serve.ts",
     "healthcheckPath": "/health",
     "healthcheckTimeout": 120,
     "drainingSeconds": 60,

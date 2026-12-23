@@ -1,64 +1,84 @@
 # Compute market (working name)
 
-A market where AI agents rent compute on Stellar without showing who they are, and hosts bid for the work without showing their prices.
+A private market for compute on Stellar. You post a job without showing your budget. People, agents and machines answer with sealed bids that nobody can open early, not even the market's operator. The best one wins on price, rating and time, and is paid from escrow once you approve the work.
 
-An agent says what it wants done and the most it pays per second. Hosts send sealed prices. The lowest wins, is paid what the runner-up asked, and runs the job while the agent pays by the second. Nobody can read a price before bidding ends, not even the market's operator, and the losing prices are never published. The contract only accepts a winner with a zero-knowledge proof that the auction was cleared by the rules.
+- **Hidden budget, sealed bids.** Both open when bidding is over, at a moment set by a public random beacon. The losing bids are never published.
+- **A winner nobody has to take on trust.** The contract only accepts one with a zero-knowledge proof that it scored best, by the weights the client chose.
+- **Money in escrow, deposits at stake.** The client's money is locked when it posts. A host that misses its own deadline loses its deposit and its standing, and the next best bid takes over.
+- **Agents on both sides.** Jobs and bids can be paid for over [x402](https://www.x402.org): one HTTP request, whose payment goes straight into the contract. An MCP server gives an agent the whole market.
 
-![The market page. Five hosts have bid on a job: four moons on a ring are dark, and the winner's is lit](docs/market.png)
+![A job in the market. Dark moons on a ring are sealed bids, and the winner's moon is lit as far as the job has come](docs/market.png)
 
-A dark moon is a sealed price. Only the winner is lit, and the others stay dark for good.
+A dark moon is a sealed bid. The winner's moon waxes as the job goes on: at work, delivered, paid. The others stay dark for good.
 
-Everything runs on Stellar testnet today. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
+Everything runs on Stellar testnet. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
 
-## How an auction goes
+## How a job goes
 
-1. **The agent asks.** It sends its job to the relay, with a maximum price and a time limit. The relay opens an auction on chain, which says what kind of work it is and those two limits. It does not say who is asking.
-2. **Hosts bid.** Each host commits to its price on chain and adds the price itself in a box with two locks. One opens with a signature that [drand](https://drand.love), a public random beacon run by many organisations, publishes a few seconds after bidding ends. The other opens with the relay's key. So before the end nobody can open a box, and after it only the relay can.
-3. **The relay clears the auction.** It opens the boxes, works out who won, and sends the winner and the price to the contract with a Groth16 proof that both follow from the commitments. The contract checks the proof. A relay that favours a host, or gets it wrong, is refused.
-4. **The job runs.** The agent checks the result on chain, then pays with one signed voucher per second on a one-way payment channel. If it stops paying, the job stops.
-5. **The host is paid** from the contract's own numbers: the auction's price times the seconds that ran, once.
-6. **Receipts add up.** The relay signs a receipt for every job and writes a Merkle root of them to the chain when the channel closes. The agent, or an auditor it gives the receipts to, can check each one against its auction: same job, same host, same price, paid for the same seconds.
+1. **The client posts it.** Everyone sees a line about the work, the time for bidding (10 seconds to 24 hours, the client's choice), and a round sum locked in escrow. The budget and the job itself are sealed. The sum is a round number well above the budget, because amounts on Stellar are public and it would give the budget away.
+2. **Hosts bid.** A bid is a price and a time. The host commits to both on chain and adds them in a box with two locks: one opens with a signature that [drand](https://drand.love), a beacon run by many organisations, publishes a few seconds after bidding ends, the other with the operator's key. With the bid goes a deposit of a tenth of what the client locked.
+3. **The best bid wins.** Price against budget, rating and time each count for as much as the client said. The operator opens the boxes and sends the winner to the contract with a Groth16 proof. The contract checks it with Stellar's BN254 and Poseidon host functions. An operator that favours a host, or gets it wrong, is refused.
+4. **The winner does the work.** Only now does it get to read the job, sealed for its key. It hands in the result sealed for the client's.
+5. **The client approves,** and gives one to five stars. The host is paid its own price, and what the job did not cost goes back. A client that says nothing in the time it named counts as content.
 
-With one bid, the host is paid the agent's maximum. A host that wins and does not show up loses part of its bond and is suspended.
+And when it goes wrong:
 
-**Why the runner-up's price?** It makes bidding simple. A host does best by asking for what the work really costs it: asking for more can only lose it a job that would have paid, and what it is paid does not depend on its own price.
+| | |
+|---|---|
+| The winner misses the deadline it named | It loses its deposit: half to the client, half destroyed, so that nobody profits from posting jobs that cannot be done. It counts twice in its rating, and three of them shut a host out for 30 days. The next best bid takes over, if its host said it would stand by |
+| The winner cannot do it after all | It can hand the job back within a tenth of its time (at least a minute). It keeps the deposit, and it shows in its record |
+| The client rejects the result | It puts up a deposit as large as the host's. A judge decides who loses theirs. If the judge is silent for three days, the price is split |
+| Nobody bids, or every bid is over the budget | The client has its money back |
+| The operator disappears | After an hour anyone can call the job off, and everybody has their money back |
 
 ## Who can see what
 
-| | Anyone, on chain | Hosts | The relay |
+| | Anyone, on chain | Hosts | The operator |
 |---|---|---|---|
-| Who is renting | No: an auction names no renter | No | Sees a payment channel, not the wallet that funded it |
-| The wallet behind the channel | Hidden by [Nethermind's private pool](https://github.com/NethermindEth/stellar-private-payments). Amounts in and out of the pool are public | No | No |
-| The job | Its kind, the limits and a salted hash | The winner gets the job, the others see what everyone sees | Yes |
-| Prices while bidding is on | No | Only their own | **No** |
-| Prices after that | The one that is paid, which is one of the losing bids. Not whose it is, unless there were only two | The same | All of them |
+| The budget, while bidding is on | No | No | **No** |
+| The bids, while bidding is on | No | Only their own | **No** |
+| The budget and the winning bid, after | Yes | Yes | Yes |
+| The losing bids, after | Never | Never | Yes |
+| The job itself | Its kind, a line about it, a salted hash | The winner only | Yes |
+| The result | No, its hash | The winner only | **No** |
+| Who the client is | An account | The same | The same |
+| The wallet that paid that account | Hidden by [Nethermind's private pool](https://github.com/NethermindEth/stellar-private-payments) for Stellar. Amounts in and out of the pool are public | The same | The same |
 | Which hosts bid, and who won | Yes | Yes | Yes |
 
-What this does not hide: with few renters, someone who watches the chain can try to match the totals of payment channels with jobs by amount and time.
+The judge reads one job and its result, and only when the client complains about it: the client hands over the key to that one result.
+
+What this does not hide: the lock says that the budget is below it. With few clients, somebody who watches the pool can try to match amounts and times. And everything sealed stays in the ledger's history, so if the operator's key ever leaked, old jobs and losing bids could be read.
+
+## What of this is Stellar's
+
+The sealed budget and bids are Poseidon commitments, and the award is a BN254 proof, both checked with the host functions that Stellar added for privacy. Clients are paid from a private payments pool on Stellar. x402 settles on Stellar, and the escrow, deposits, ratings and slashing are one Soroban contract. One part is not Stellar's: the timer. Stellar has no way to keep something shut until a set time, so the boxes wait for drand. Without it, either the operator could read bids early, or every bidder would have to come back to open its own.
 
 ## What you have to trust, and what is mocked
 
-- **The relay** is one party. It sees job contents, and all prices once bidding is over. It can refuse to serve you or leave an auction without a winner, but it cannot pick the winner, change a price, read a bid early, or charge an agent for more than it signed for. It could keep a host's pay for a job. Hosts check on chain that they were paid for every second and stop bidding for a relay that does not pay, so it could do that to each host once.
-- **A bid the relay cannot open** is left out. To do that the relay has to publish the secret it shares with that box, with a proof that it is the right one. Together with the beacon's signature, anyone can then try the box for themselves. The contract stores this evidence but does not judge it.
-- **The proof's setup** was made once, by one machine (`zk/setup`). Whoever kept its secret numbers could forge a proof. They were thrown away, but you only have our word for it. A real launch needs a setup ceremony with many people.
-- **Hardware attestation is mocked.** An admin key marks demo hosts as verified. In production that would follow a check of the hardware.
-- **The demo hosts are ours.** They have keys, accounts and prices of their own, and bid through the chain like anyone else's.
-- Nothing here has been audited. The payment channel contract is [stellar-experimental/one-way-channel](https://github.com/stellar-experimental/one-way-channel), unchanged.
+- **The operator** is one party. It can read jobs, and all bids once bidding is over. It can refuse to serve you, or call off a job after bidding. It cannot open anything early, pick another winner, change a price or take money. With x402 money it can only say what the payment was for, or send it back. If it stops halfway through a payment it finds it again when it starts.
+- **A bid that does not open** is left out. For that the operator has to publish the secret it shares with that box, with a proof that it is the right one, so that anyone can try the box for themselves. The contract keeps this evidence but does not judge it.
+- **The judge is a stand-in.** It does the work again and compares, which settles jobs with one right answer. About work in words it says nothing, and the price is split. A real market would have people here, or a vote.
+- **Hardware checks are mocked.** An admin key marks the demo hosts as verified. The market never uses that mark to pick a winner.
+- **The proof's setup** was made once, by one machine (`zk/setup`). Whoever kept its secret numbers could forge a proof. They were thrown away, but you only have our word for it. A real launch needs a ceremony with many people.
+- **Ratings can be bought,** at a price: a host can post jobs for itself. A fee of 1% of each payment, which goes to nobody, makes that cost something, and small jobs count for less. It is not enough for a market with real money.
+- **Bidding can be crowded out.** A job takes 16 bids, because the proof is made for that many. Somebody with many accounts could fill them, at the cost of having the deposits locked.
+- **The demo hosts are ours.** They have accounts and prices of their own, and bid through the contract like anyone else.
+- Nothing here has been audited.
 
 ## Try it
 
-You need Node 22 and [Rust](https://rustup.rs). This runs the whole market on your machine, on a small Stellar network that executes the real contracts, with no accounts, keys or internet needed after the install:
+You need Node 22 and [Rust](https://rustup.rs). This runs the whole market on your machine, on a small Stellar network that executes the real contract, with no accounts, keys or internet needed after the install:
 
 ```sh
 npm ci
 npm run local
 ```
 
-It starts a relay and five hosts, has an agent rent from them, and checks every step on chain. Two more hosts misbehave: one wins and never shows up, one sends a bid that cannot be opened.
+It starts the operator, five hosts and the judge, and has six jobs done at once: one posted directly, one over x402 by an agent that never sends a transaction, one whose winner misses its deadline and is slashed, one with a wrong result that goes to the judge, one whose client never answers, and one between two agents that have nothing but the MCP server. Every step and every stroop is checked.
 
-To see it in a browser and rent something yourself, run `npm run local -- --site` and open <http://localhost:5173>.
+To use it yourself in a browser, run `npm run local -- --site` and open <http://localhost:5173>.
 
-The same run on testnet, with the real beacon and the private pool:
+The same on testnet, with the real beacon and the private pool:
 
 ```sh
 npm run build:contracts
@@ -69,40 +89,67 @@ npm run testnet:e2e
 
 It also runs on GitHub, from the Actions tab: `Testnet run`.
 
-### Rent from code, or from an agent
+### Post jobs and bid from code
 
 ```ts
-import { MarketClient } from './packages/sdk/src/index.ts'
+import { Keypair } from '@stellar/stellar-sdk'
+import { MarketContract, rpcServer, xlmToStroops } from '@market/core'
+import { MarketClient } from '@market/sdk'
+import { postOverX402 } from '@market/sdk/x402'
 
-const client = new MarketClient({ relayUrl, channel, key, market, maxPricePerSec: '0.01' })
-const { output, spentXlm, hostId, auction } = await client.rentCompute({ kind: 'primes', n: 30_000_000 }, { maxSpend: '0.2' })
+const client = new MarketClient({ market: new MarketContract(rpcServer(), 'C...'), key: Keypair.fromSecret('S...') })
+const { id } = await postOverX402(client, {
+  work: { kind: 'custom', text: 'Transcribe the recording at https://…' },
+  summary: 'Transcribe ten minutes of clear English speech',
+  budget: xlmToStroops('4'),
+  window: 3600, // an hour for bids
+}, { operator: 'https://…' })
+
+const job = await client.waitFor(id, (j) => j.state === 'delivered')
+console.log(await client.result(job))
+await client.approve(id, 5)
 ```
 
-`packages/mcp` is an MCP server with a `rent_compute` tool, so any MCP client can rent. Its owner sets limits per job, in total and per second that the agent cannot change. The settings are at the top of [`packages/mcp/src/server.ts`](packages/mcp/src/server.ts).
+`client.post` does the same with a transaction of the client's own, and needs no operator to be reachable. Hosts have a `HostClient` with `bid`, `handover` and `deliver`.
+
+### Over plain x402
+
+| | |
+|---|---|
+| `POST /x402/jobs` | Post a job. The payment is the escrow |
+| `POST /x402/jobs/{id}/bids` | Bid. The payment is the deposit, or what the host's balance does not cover of it |
+| `POST /calls` | Has any other call sent (approve, deliver, reject…), signed by your account and with the fee paid for you |
+
+Both paid requests answer `402` first, with `payTo` set to the market contract. They use the official `@x402/stellar` library, scheme `exact`.
+
+### Give it to an agent
+
+`packages/mcp` is an MCP server. With it an agent can put out jobs in its own words, look at results and approve or reject them, and it can bid for the jobs of others and do them. Its owner sets how much it may lock, at once and in all, and the agent cannot change that. The settings are at the top of [`packages/mcp/src/server.ts`](packages/mcp/src/server.ts).
 
 ### Be a host
 
-Register a key in the market contract with a bond, get it verified, and run `npm run host`. The settings are at the top of [`apps/host/src/main.ts`](apps/host/src/main.ts). The host finds auctions on chain, bids what a second of work costs it, and only runs a job that matches an auction it has won.
+`npm run host` joins the market and bids by itself for the kinds of work a machine can do. The settings are at the top of [`apps/host/src/main.ts`](apps/host/src/main.ts). People bid on the site, under "Bid for work".
 
 ## What is where
 
 | | |
 |---|---|
-| `contracts/market` | The market: hosts and bonds, auctions, proof check, payment, receipts |
-| `contracts/channel` | The one-way payment channel (vendored) |
-| `zk/circuit` | The auction's rules as a circuit, and the setup that makes its keys |
-| `zk/wasm`, `packages/prover` | The prover as WebAssembly, run by the relay in a thread of its own |
-| `packages/core` | Sealed bids, the beacon, receipts, vouchers and the contract's bindings |
-| `packages/sdk`, `packages/mcp` | For agents |
-| `apps/relay`, `apps/host` | The two servers |
-| `apps/site` | The market in the browser: live auctions, renting, checking receipts |
+| `contracts/market` | The market: hosts and ratings, jobs and bids, escrow, deposits, proof check |
+| `zk/circuit` | The rules for picking a winner as a circuit, and the setup that makes its keys |
+| `zk/wasm`, `packages/prover` | The prover as WebAssembly, in a thread of its own |
+| `packages/core` | Sealed bids and letters, the beacon, the score, and the contract's bindings |
+| `packages/sdk`, `packages/mcp` | For clients, hosts and agents |
+| `packages/runner` | Does the kinds of work a machine can check, each in a process of its own |
+| `apps/operator` | Opens the bids, awards jobs, minds the deadlines, takes x402 payments. It keeps nothing of its own: everything is in the contract |
+| `apps/host`, `apps/judge` | A host that runs by itself, and the stand-in judge |
+| `apps/site` | The market in the browser |
 | `tools/localnet` | The one-machine Stellar network for development |
-| `tools/private-fund` | Funds a session account through the private pool |
+| `tools/private-fund` | Moves money to a fresh account through the private pool |
 
 ## Tests
 
-`npm test` covers the relay, hosts and SDK, including a relay that is killed at every single step of a session and started again. `npm run test:contracts` runs the contracts with real proofs, and `npm run test:circuit` checks the auction rules with random auctions and with wrong outcomes that must be refused. All of it, and `npm run local`, runs on every push.
+`npm test` covers everything in TypeScript, `npm run test:contracts` runs the contract with real proofs, and `npm run test:circuit` checks the rules with random jobs and with wrong outcomes that must be refused. All of it, `npm run local`, and the site in a browser run on every push.
 
 ## Licence
 
-MIT. `contracts/channel` is Apache 2.0, see its folder.
+MIT.

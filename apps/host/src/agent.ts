@@ -1,6 +1,6 @@
 import { isOver, isSealKey, refusal, type Job, type Offer, type WorkKind } from '@market/core'
 import { runWork } from '@market/runner'
-import { coreSecondsIn, type HostClient } from '@market/sdk'
+import { coreSecondsIn, summarize, type HostClient } from '@market/sdk'
 import { priceWhenBusy, readPrices } from './prices.ts'
 
 export interface AgentOptions {
@@ -120,8 +120,9 @@ export class HostAgent {
     this.working.set(job.id, stop)
     try {
       const full = await host.handover(job)
-      // The size it named was what we priced, so work of another kind is not what we agreed to.
+      // The kind and the size that the job named are what we priced. More than that is not what we agreed to.
       if (!full || full.work.kind !== job.terms.kind) return void (await this.handBack(job, 'it is not the job that was posted'))
+      if ((summarize(full.work).coreSeconds ?? 0) > (coreSecondsIn(job.terms.summary) ?? 0)) return void (await this.handBack(job, 'it is more work than it said'))
       this.log(`won job ${job.id}, working on it`)
       let output: unknown
       try {

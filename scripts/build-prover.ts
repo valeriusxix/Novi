@@ -1,6 +1,6 @@
 /**
  * Builds the prover (zk/wasm) into packages/prover, where it is kept in the
- * repository so that running a relay needs no Rust. With --check it changes
+ * repository so that running an operator needs no Rust. With --check it changes
  * nothing, and fails if the file there is not what this code builds to.
  */
 import { copyFileSync, readFileSync } from 'node:fs'

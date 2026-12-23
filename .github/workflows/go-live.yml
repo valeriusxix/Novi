@@ -1,6 +1,7 @@
 name: Go live
 
-# Puts the public testnet demo online on Railway: a new market with five demo hosts, and the relay.
+# Puts the public testnet demo online on Railway: a new market with its operator, a
+# stand-in judge and five demo hosts.
 # Needs one repository secret, RAILWAY_TOKEN: a project token of a Railway project whose only
 # service deploys this repository. Every run makes a new market with new keys, so afterwards the
 # site has to be pointed at it (the last lines of the log say how).
@@ -35,9 +36,9 @@ jobs:
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
         run: '[ -n "$RAILWAY_TOKEN" ] || { echo "::error::Add the RAILWAY_TOKEN repository secret first."; exit 1; }'
-      - run: npm run build:contracts -- --check
+      - run: npm run build:contracts
       - run: npm run testnet:setup
-      - name: Give the market to the relay on Railway, and start it
+      - name: Give the market to Railway, and start it
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
         run: npx tsx scripts/go-live.ts

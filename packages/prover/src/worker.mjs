@@ -1,5 +1,5 @@
 // Runs the prover (zk/wasm) in a thread of its own: a proof takes about a second of computing,
-// and the relay has payments to answer meanwhile. Plain JavaScript, so it starts without a loader.
+// and the operator has payments to answer meanwhile. Plain JavaScript, so it starts without a loader.
 import { readFileSync } from 'node:fs'
 import { parentPort } from 'node:worker_threads'
 

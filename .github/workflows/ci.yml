@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   code:
-    name: Relay, hosts, SDK
+    name: Operator, hosts, judge, SDK, site
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -49,8 +49,7 @@ jobs:
       - run: npm ci
       - run: npm run test:contracts
       - run: npm run test:circuit
-      # The files this code builds to are the ones the relay knows and uses.
-      - run: npm run build:contracts -- --check
+      # The prover in the repository is the one this code builds to.
       - run: npm run build:prover -- --check
 
   market:

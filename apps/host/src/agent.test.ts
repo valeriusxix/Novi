@@ -83,6 +83,16 @@ describe('a host that runs by itself', () => {
     expect(await client.result(await market.job(id))).toEqual({ output: { n: 1000, primes: 168 } })
   })
 
+  it('hands a job back that is more work than it said', async () => {
+    const { id, full } = await post({ work: { kind: 'hash', input: '', rounds: 9_000_000 }, summary: 'Compute hashes, about 1 core-second of work.' })
+    const a = agent()
+    await a.look()
+    expect(bids()).toBe(1)
+    await win(id, full)
+    await a.look()
+    await vi.waitFor(() => expect(market.calls.at(-1)).toBe('hand_back'))
+  })
+
   it('hands a job back that is not the one that was posted', async () => {
     const { id, full } = await post()
     const a = agent()

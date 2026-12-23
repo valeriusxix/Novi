@@ -1,6 +1,6 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 
-/** Largest request body the relay and hosts accept. Job specs are at most a few KiB. */
+/** Largest request body the operator accepts. A sealed job is at most 8 KiB, and twice that in hex. */
 export const MAX_BODY_BYTES = 64 * 1024
 
 export class BodyTooLargeError extends Error {
