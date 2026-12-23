@@ -1,8 +1,6 @@
 import { Address, hash, Keypair, nativeToScVal, rpc, StrKey, xdr } from '@stellar/stellar-sdk'
 import { signHostProof } from './hostProof.ts'
 import { TESTNET } from './network.ts'
-import { jobHash, type JobSpec } from './protocol.ts'
-import { sha256 } from './receipts.ts'
 import type { SealedBid } from './seal.ts'
 import { invoke, simulateCall, type SentTx } from './soroban.ts'
 
@@ -50,7 +48,7 @@ export interface Auction {
   id: number
   state: AuctionState
   kind: string
-  /** Salted hash of the job (`jobCommitment`), hex. */
+  /** Salted hash of the job (`jobHash`), hex. */
   job: string
   maxPrice: bigint
   maxSeconds: number
@@ -128,7 +126,7 @@ export function readAuction(v: Record<string, unknown>): Auction {
 }
 
 /** The number that ties a commitment to one auction, in one contract, on one network (`tag` in the contract). */
-export function auctionTag(market: string, auction: number, passphrase = TESTNET.passphrase): Uint8Array {
+export function auctionTag(market: string, auction: number, passphrase: string = TESTNET.passphrase): Uint8Array {
   const entry = (key: string, val: xdr.ScVal) => new xdr.ScMapEntry({ key: nativeToScVal(key, { type: 'symbol' }), val })
   const map = xdr.ScVal.scvMap([
     entry('auction', nativeToScVal(auction, { type: 'u32' })),
@@ -139,16 +137,6 @@ export function auctionTag(market: string, auction: number, passphrase = TESTNET
   const tag = new Uint8Array(hash(Buffer.from(map.toXDR())))
   tag[0] = 0
   return tag
-}
-
-/**
- * What goes on chain about a job: a hash that says nothing without the salt.
- * (Without one, a short job could be found by trying.) The renter, the winner
- * and whoever holds the receipt can check that it is the job that was run.
- */
-export function jobCommitment(spec: JobSpec | string, saltHex: string): string {
-  const inner = typeof spec === 'string' ? spec : jobHash(spec)
-  return sha256(`market/job/1\n${saltHex}\n${inner}`).toString('hex')
 }
 
 const u32 = (n: number) => nativeToScVal(n, { type: 'u32' })

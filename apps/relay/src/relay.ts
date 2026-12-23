@@ -4,6 +4,7 @@ import {
   ChannelNotFoundError,
   closeIsEffective,
   hostResultDigest,
+  isSalt,
   jobHash,
   MIN_REFUND_WAIT_LEDGERS,
   receiptProblem,
@@ -15,11 +16,13 @@ import {
   validateJob,
   verifyCommitment,
   verifyReceipt,
+  type JobOrder,
   type JobSpec,
   type JobState,
   type JobStatus,
   type SignedReceipt,
 } from '../../../packages/core/src/index.ts'
+import { Auctions, type AuctionsOptions } from './auctions.ts'
 import type { HostInfo, RelayChain } from './chain.ts'
 import { hostFetch, type HostFetch, type PrivateHosts } from './hostFetch.ts'
 import { HostCallError, Hosts, hostText } from './hosts.ts'
@@ -35,12 +38,13 @@ export { RelayError } from './util.ts'
 /**
  * The relay.
  *
- * Agents pay it per second through a one-way channel; it runs their jobs on a
- * registered host and pays the host. Hosts never learn which channel a job
- * came from, and the chain only ever sees host totals and a Merkle root of the
- * relay's receipts. The relay is a single trusted party in this build (see
- * the README): it sees channels and job contents, but not who funded the
- * channel, because channels are funded from Nethermind's private pool.
+ * Agents pay it per second through a one-way channel. It puts each job up for
+ * auction (auctions.ts), runs it on the host that won and pays that host. Hosts
+ * never learn which channel a job came from, and the chain shows auctions
+ * without a renter, and channels without their jobs. The relay is a single
+ * trusted party in this build (see the README): it sees channels and job
+ * contents, but not who funded the channel, because channels are funded from
+ * Nethermind's private pool.
  */
 
 const MINUTE = 60_000
@@ -96,7 +100,7 @@ interface ChannelState {
   receipts: SignedReceipt[]
   /** How many of them are in the store. */
   savedReceipts: number
-  /** Payouts for a job that just ended. They start once they, the receipt and the channel are saved. */
+  /** What a job that just ended leaves to be done on chain. It starts once it, the receipt and the channel are saved. */
   newDues: SavedDue[]
   /** The last attempt to save failed. */
   unsaved?: boolean
@@ -110,27 +114,39 @@ interface ChannelState {
   sweeping?: boolean
   /** Chain work the sweep started is still going. */
   busy?: boolean
-  /** Failed jobs are free, so a channel may only have so many of them in a row. */
+  /** An auction costs the relay fees even if no paid job comes of it, so a channel may only have so many of those in a row. */
   failures: TokenBucket
 }
 
 /** How early a host may report a stop and still count as having run out of paid time. */
 const STOP_TOLERANCE_MS = 1500
 
+/** The host that won a job, and what it is paid. */
+interface Winner {
+  host: HostInfo
+  hostUrl: string
+  price: bigint
+}
+
 interface RelayJob {
   jobId: string
   channel: string
-  host: HostInfo
-  hostUrl: string
-  /** Kept until the host has it. */
+  /** Kept, with its salt, until the host has it. */
   spec?: JobSpec
+  salt?: string
+  /** Salted, as in the auction. */
   jobHash: string
+  maxPrice: bigint
+  maxSeconds: number
+  auction?: number
+  /** Set once the auction is over. */
+  won?: Winner
   cumulativeAtStart: bigint
   sigAtStart?: Buffer
   paidSeconds: number
   state: JobState
-  /** When the job was made; a job still unpaid after `pendingTimeoutMs` is dropped. */
-  createdAt: number
+  /** When the host was found; a job still unpaid `pendingTimeoutMs` after that is dropped. */
+  wonAt?: number
   /** The host is being asked to start it, so it holds a slot already. */
   starting?: boolean
   /** The address the job was asked for from, where the relay knows it: one running job each. */
@@ -146,6 +162,8 @@ interface RelayJob {
 export interface RelayOptions {
   key: Keypair
   chain: RelayChain
+  /** How its auctions are held. */
+  auctions: Omit<AuctionsOptions, 'chain' | 'passphrase'>
   token: string
   passphrase: string
   /**
@@ -159,7 +177,7 @@ export interface RelayOptions {
    * not lose them. Without one they live in memory only. Call `load` first.
    */
   store?: RelayStore
-  /** How long the registry's host list is used before it is read again. Default 10 s. */
+  /** How long the market's host list is used before it is read again. Default 10 s. */
   hostCacheMs?: number
   /** Shortest refund wait (ledgers) a channel may have. Default MIN_REFUND_WAIT_LEDGERS. */
   minRefundWaitLedgers?: number
@@ -203,13 +221,15 @@ export interface RelayOptions {
   newChannelLookupsPerSec?: number
   /** The same for one client, with bursts of five times that. Default 2. */
   newChannelLookupsPerClient?: number
-  /** A host announce re-reads the registry at most this often. Default 5 s. */
+  /** A host announce re-reads the host list at most this often. Default 5 s. */
   announceRefreshMs?: number
   fetchImpl?: HostFetch
   log?: (msg: string) => void
   /** Jobs that may run at once, across all channels (default: no limit). */
   maxActiveJobs?: number
-  /** Most seconds one job may be paid for (default: no limit). Guards a shared demo host. */
+  /** Auctions that may be on at once (default 10). Each costs the relay fees, and so far nobody has paid for them. */
+  maxAuctions?: number
+  /** Most seconds one job may be paid for (default 3600). */
   maxJobSeconds?: number
 }
 
@@ -222,11 +242,13 @@ export class Relay {
   private store?: RelayStore
   private log: (msg: string) => void
   private hosts: Hosts
+  private auctions: Auctions
   private payouts: Payouts
   private channels = new Map<string, ChannelState>()
   /** At most one per channel: its latest. */
   private jobs = new Map<string, RelayJob>()
   private maxActiveJobs: number
+  private maxAuctions: number
   private maxJobSeconds: number
   private minRefundWait: number
   private channelCheckMs: number
@@ -263,7 +285,8 @@ export class Relay {
     this.store = opts.store
     this.log = opts.log ?? ((m) => console.log(m))
     this.maxActiveJobs = opts.maxActiveJobs ?? Infinity
-    this.maxJobSeconds = opts.maxJobSeconds ?? Infinity
+    this.maxAuctions = opts.maxAuctions ?? 10
+    this.maxJobSeconds = opts.maxJobSeconds ?? 3600
     this.minRefundWait = opts.minRefundWaitLedgers ?? MIN_REFUND_WAIT_LEDGERS
     this.channelCheckMs = opts.channelCheckMs ?? 10_000
     this.channelMaxStaleMs = opts.channelMaxStaleMs ?? MINUTE
@@ -289,6 +312,15 @@ export class Relay {
       staleMs: opts.hostStaleMs ?? 3 * MINUTE,
       chainTimeoutMs: this.chainTimeoutMs,
       hostTimeoutMs: opts.hostTimeoutMs ?? 10_000,
+    })
+    this.auctions = new Auctions({
+      ...opts.auctions,
+      chain: opts.chain,
+      passphrase: opts.passphrase,
+      send: (label, fn) => this.sendTx(label, fn, true),
+      tell: (auction) => void this.hosts.tell(auction).catch((e) => this.log(`could not tell the hosts of auction ${auction}: ${errText(e)}`)),
+      log: this.log,
+      chainTimeoutMs: this.chainTimeoutMs,
     })
     this.payouts = new Payouts({
       chain: opts.chain,
@@ -318,16 +350,29 @@ export class Relay {
     if (!this.store) return
     const { channels, dues } = await this.store.load()
     for (const { state, receipts } of channels) this.channels.set(state.channel, this.revive(state, receipts))
-    // Payouts are written before the job is marked as over, and start after. If the job still
-    // counts as running, they never started, and will be worked out again when it ends.
+    // A payout is written before the job is marked as over, and starts after. If the job still
+    // counts as running, it never started, and will be worked out again when the job ends.
+    const running = new Set([...this.jobs.values()].map((j) => j.auction))
     const owed: SavedDue[] = []
     for (const due of dues) {
-      if (this.jobs.has(due.job)) await this.store.forgetDue(due.id)
+      if (running.has(due.auction)) await this.store.forgetDue(due.auction)
       else owed.push(due)
     }
     this.payouts.resume(owed)
     if (channels.length + owed.length > 0) {
       this.log(`picked up ${channels.length} channels, ${this.jobs.size} running jobs and ${owed.length} unpaid payouts`)
+    }
+  }
+
+  /**
+   * Finish auctions that were won but whose job never started because the relay
+   * stopped in between. Call this once after `load`.
+   */
+  async tidyUp(): Promise<void> {
+    const mine = new Set([...this.jobs.values()].map((j) => j.auction))
+    for (const { id, state, winner } of await this.chain.recentAuctions(20)) {
+      if ((state !== 'awarded' && state !== 'accepted') || mine.has(id) || this.payouts.has(id)) continue
+      this.nothingToPay(id, winner!)
     }
   }
 
@@ -364,11 +409,12 @@ export class Relay {
       }
       st.unsaved = true
     } else if (s.job) {
-      const { host, ...job } = s.job
+      const { host, hostUrl, price, ...job } = s.job
       st.job = {
         ...job,
         channel: s.channel,
-        host: { ...host, pricePerSec: BigInt(host.pricePerSec) },
+        won: { host, hostUrl, price: BigInt(price) },
+        maxPrice: BigInt(price),
         cumulativeAtStart: BigInt(job.cumulativeAtStart),
         sigAtStart: bytes(job.sigAtStart),
         state: 'running',
@@ -396,12 +442,12 @@ export class Relay {
       job: job && {
         jobId: job.jobId,
         jobHash: job.jobHash,
-        host: { ...job.host, pricePerSec: job.host.pricePerSec.toString() },
-        hostUrl: job.hostUrl,
+        auction: job.auction!,
+        ...savedWinner(job.won!),
+        maxSeconds: job.maxSeconds,
         cumulativeAtStart: job.cumulativeAtStart.toString(),
         sigAtStart: job.sigAtStart?.toString('base64'),
         paidSeconds: job.paidSeconds,
-        createdAt: job.createdAt,
         startedAt: job.startedAt!,
       },
     }
@@ -673,7 +719,7 @@ export class Relay {
     await this.withLock(st.channel, async () => {
       const job = this.activeJob(st)
       if (job?.state === 'running') await this.checkHost(job, st)
-      else if (job && !job.starting && Date.now() - job.createdAt >= this.pendingTimeoutMs) this.dropJob(job, 'never paid')
+      else if (job?.state === 'pending' && !job.starting && Date.now() - job.wonAt! >= this.pendingTimeoutMs) this.dropJob(job, 'never paid')
       if (st.unsaved) await this.save(st)
       if (st.job?.endedAt !== undefined && Date.now() - st.job.endedAt >= KEEP_ENDED_JOB_MS) {
         this.jobs.delete(st.job.jobId)
@@ -741,16 +787,20 @@ export class Relay {
     return next
   }
 
-  private onChain(label: string, fn: () => Promise<string>, urgent = false): Promise<string> {
+  private sendTx<T extends { hash: string }>(label: string, fn: () => Promise<T>, urgent: boolean): Promise<T> {
     const run = this.txq.run(async () => {
-      const hash = await fn()
-      this.txs.push({ label, hash })
+      const sent = await fn()
+      this.txs.push({ label, hash: sent.hash })
       if (this.txs.length > KEEP_TXS) this.txs.shift()
-      this.log(`  ✓ ${label}\n    ${txLink(hash)}`)
-      return hash
+      this.log(`  ✓ ${label}\n    ${txLink(sent.hash)}`)
+      return sent
     }, urgent)
     run.catch((e) => this.log(`  tx ${label} failed: ${errText(e)}`))
     return run
+  }
+
+  private async onChain(label: string, fn: () => Promise<string>, urgent = false): Promise<string> {
+    return (await this.sendTx(label, async () => ({ hash: await fn() }), urgent)).hash
   }
 
   // ── Jobs ───────────────────────────────────────────────────────────────────
@@ -767,63 +817,121 @@ export class Relay {
   /**
    * Only jobs that are paid for hold a slot. Making a job is free, so if that
    * were enough, a few channels could keep everyone else out without paying.
+   * Auctions have a limit of their own, for the same reason.
    */
-  private refuseIfFull(job?: RelayJob): void {
+  private refuseIfFull(job: Pick<RelayJob, 'client' | 'state'>): void {
     let running = 0
+    let auctions = 0
     let mine = 0
     for (const j of this.jobs.values()) {
-      if (j === job || !(j.state === 'running' || j.starting)) continue
-      running++
-      if (job?.client !== undefined && j.client === job.client) mine++
+      const holds = j.state === 'running' || j.starting
+      const bidding = j.state === 'bidding' && job.state === 'bidding'
+      if (j === job || !(holds || bidding)) continue
+      if (bidding) auctions++
+      else running++
+      if (job.client !== undefined && j.client === job.client) mine++
     }
-    // One visitor cannot hold every slot: each address gets one running job at a time.
+    // One visitor cannot hold every slot: each address gets one job at a time.
     if (mine >= 1) throw new RelayError(429, 'you already have a job running here; wait for it to end')
-    if (running >= this.maxActiveJobs) throw new RelayError(503, 'the host is busy with other jobs, try again in a minute')
+    if (running >= this.maxActiveJobs) throw new RelayError(503, 'too many jobs are running, try again in a minute')
+    if (auctions >= this.maxAuctions) throw new RelayError(503, 'too many auctions are on, try again in a minute')
   }
 
-  async createJob(channel: string, signer: string | null, spec: JobSpec, client?: string): Promise<JobStatus> {
-    const err = validateJob(spec)
-    if (err) throw new RelayError(400, err)
+  /** What is wrong with an order, or its parts in the form they are used here. */
+  private readOrder(order: Omit<JobOrder, 'channel'>): Pick<RelayJob, 'spec' | 'salt' | 'jobHash' | 'maxPrice' | 'maxSeconds'> {
+    const { spec, salt, maxPricePerSec, maxSeconds } = order
+    const problem = validateJob(spec)
+    if (problem) throw new RelayError(400, problem)
+    if (!isSalt(salt)) throw new RelayError(400, 'salt must be 32 bytes as hex')
+    if (typeof maxPricePerSec !== 'string' || !/^[1-9]\d{0,17}$/.test(maxPricePerSec)) throw new RelayError(400, 'maxPricePerSec must be stroops as a decimal string')
+    if (!Number.isInteger(maxSeconds) || maxSeconds < 1 || maxSeconds > this.maxJobSeconds) {
+      throw new RelayError(400, `maxSeconds must be from 1 to ${this.maxJobSeconds}`)
+    }
+    return { spec, salt, jobHash: jobHash(spec, salt), maxPrice: BigInt(maxPricePerSec), maxSeconds }
+  }
+
+  /**
+   * Put a job up for auction. This returns at once, and the job's status shows
+   * when a host has won it. It starts with the first voucher after that.
+   */
+  async createJob(channel: string, signer: string | null, order: Omit<JobOrder, 'channel'>, client?: string): Promise<JobStatus> {
+    const wanted = this.readOrder(order)
     const st = await this.authorize(channel, signer, client)
     if (st.closed) throw new RelayError(400, 'channel is closed')
     await this.refresh(st)
-    const { host, url } = await this.hosts.pick()
-    const tooLow = () => st.cumulative + host.pricePerSec > st.deposited
+    if (this.hosts.online === 0) throw new RelayError(503, 'no host is online')
+    const tooLow = () => st.cumulative + wanted.maxPrice > st.deposited
     if (tooLow()) await this.refresh(st, true) // the payer may just have topped it up
     return this.withLock(channel, async () => {
       if (this.stopping) throw new RelayError(503, 'the relay is restarting, try again in a minute')
       if (st.closed) throw new RelayError(400, 'channel is closed')
       if (st.closing) throw new RelayError(400, 'channel is closing')
       await this.updateJob(st)
-      if (this.activeJob(st)?.state === 'running') throw new RelayError(409, 'a job is already running on this channel')
+      const same = this.activeJob(st)
+      if (same?.jobHash === wanted.jobHash) return this.status(same, st) // asked for again, because the answer got lost
+      this.refuseIfBusy(st)
       if (st.unsaved) await this.save(st)
       if (st.unsaved) throw new RelayError(503, 'the relay cannot save its records right now, try again later')
-      if (tooLow()) throw new RelayError(402, 'channel balance is too low for one second')
-      if (!st.failures.has()) throw new RelayError(429, 'too many jobs failed on this channel, try again in a moment')
-      this.refuseIfFull({ client } as RelayJob)
+      if (tooLow()) throw new RelayError(402, 'channel balance is too low for one second at that price')
+      if (!st.failures.has()) throw new RelayError(429, 'too many jobs came to nothing on this channel, try again in a moment')
+      this.refuseIfFull({ client, state: 'bidding' })
       // The channel's last job makes room for the new one; its receipt stays with the channel.
       if (st.job) {
         this.dropJob(st.job, 'never paid')
         this.jobs.delete(st.job.jobId)
       }
       const job: RelayJob = {
+        ...wanted,
         jobId: randomUUID(),
         channel,
-        host,
-        hostUrl: url,
-        spec,
-        jobHash: jobHash(spec),
         cumulativeAtStart: st.cumulative,
         sigAtStart: st.sig,
         paidSeconds: 0,
-        state: 'pending',
-        createdAt: Date.now(),
+        state: 'bidding',
         client,
       }
       this.jobs.set(job.jobId, job)
       st.job = job
+      void this.findHost(job, st)
       return this.status(job, st)
     })
+  }
+
+  /** Hold a job's auction, and have the job wait for its first voucher once a host has won. */
+  private async findHost(job: RelayJob, st: ChannelState): Promise<void> {
+    let problem: string | undefined
+    try {
+      const terms = { kind: job.spec!.kind, job: job.jobHash, maxPrice: job.maxPrice, maxSeconds: job.maxSeconds }
+      const { winner, price } = await this.auctions.hold(terms, (id) => (job.auction = id))
+      const host = winner === undefined ? undefined : await this.hosts.byId(winner)
+      const hostUrl = host && this.hosts.where(host.hostKey)
+      if (hostUrl) job.won = { host, hostUrl, price: price! }
+      else if (winner === undefined) problem = 'no host offered to do it for that price'
+      else {
+        problem = 'the host that won cannot be reached'
+        this.nothingToPay(job.auction!, winner)
+      }
+    } catch (e) {
+      this.log(`the auction for job ${job.jobId} did not go through: ${errText(e)}`)
+      problem = 'the auction did not go through'
+    }
+    await this.withLock(st.channel, async () => {
+      job.state = 'pending'
+      job.wonAt = Date.now()
+      if (problem) this.dropJob(job, problem)
+    })
+  }
+
+  /** Finish an auction whose job never ran. If the host has confirmed it owes nothing; if it never does, it forfeits its stake. */
+  private nothingToPay(auction: number, hostId: number): void {
+    this.payouts.start({ v: 1, auction, hostId, seconds: 0, tries: 0 })
+  }
+
+  /** A job on this channel is running, or its auction is. */
+  private refuseIfBusy(st: ChannelState): void {
+    const state = this.activeJob(st)?.state
+    if (state === 'running') throw new RelayError(409, 'a job is running on this channel')
+    if (state === 'bidding') throw new RelayError(409, 'an auction is on for this channel')
   }
 
   private isSignedBy(st: ChannelState, amount: bigint, sig: Buffer): boolean {
@@ -850,14 +958,13 @@ export class Relay {
     else if (age >= this.channelCheckMs) void this.refresh(st).catch(() => undefined) // logged there
     return this.withLock(st.channel, async () => {
       if (this.isEnded(job)) return this.status(job, st)
+      if (!job.won) throw new RelayError(409, 'the auction for this job is still on')
       if (job.paidSeconds > 0 && amount === st.cumulative && this.isSignedBy(st, amount, sig)) return this.status(job, st)
       if (st.closing) throw new RelayError(409, 'channel is closing; no more vouchers are taken')
       if (this.stopping) throw new RelayError(402, 'the relay is restarting and takes no more seconds')
       if (Date.now() - st.checkedAt > this.channelMaxStaleMs) throw new RelayError(503, 'the channel cannot be checked on chain right now; try again shortly')
-      if (job.paidSeconds >= this.maxJobSeconds) {
-        throw new RelayError(402, `this relay runs a job for at most ${this.maxJobSeconds} seconds`)
-      }
-      const expected = st.cumulative + job.host.pricePerSec
+      if (job.paidSeconds >= job.maxSeconds) throw new RelayError(402, `this job was auctioned for at most ${job.maxSeconds} seconds`)
+      const expected = st.cumulative + job.won.price
       if (amount !== expected) throw new RelayError(400, `voucher must be for cumulative ${expected}`)
       if (amount > st.deposited) throw new RelayError(402, 'channel balance is too low for another second')
       if (!this.isSignedBy(st, amount, sig)) throw new RelayError(401, 'voucher signature does not match the channel key')
@@ -897,19 +1004,19 @@ export class Relay {
   }
 
   private callHost(job: RelayJob, method: 'GET' | 'POST', path: string, data?: unknown): Promise<Record<string, unknown>> {
-    return this.hosts.call(job.host, job.hostUrl, method, path, data)
+    return this.hosts.call(job.won!.host, job.won!.hostUrl, method, path, data)
   }
 
   private async startOnHost(job: RelayJob): Promise<Record<string, unknown>> {
     job.starting = true
     try {
-      const view = await this.callHost(job, 'POST', '/jobs', { jobId: job.jobId, spec: job.spec, paidSeconds: job.paidSeconds })
+      const view = await this.callHost(job, 'POST', '/jobs', { jobId: job.jobId, auction: job.auction, spec: job.spec, salt: job.salt, paidSeconds: job.paidSeconds })
       job.state = 'running'
       job.startedAt = Date.now()
       job.spec = undefined
       return view
     } catch (e) {
-      if (!(e instanceof HostCallError && e.hostStatus !== undefined)) this.hosts.drop(job.host.hostKey) // it did not answer at all
+      if (!(e instanceof HostCallError && e.hostStatus !== undefined)) this.hosts.drop(job.won!.host.hostKey) // it did not answer at all
       throw e
     } finally {
       job.starting = false
@@ -961,6 +1068,8 @@ export class Relay {
   /** End a job that never ran: nothing was charged, so there is no receipt. Leaves any other job alone. */
   private dropJob(job: RelayJob, reason: string): void {
     if (job.state !== 'pending') return
+    this.channels.get(job.channel)?.failures.take()
+    if (job.won) this.nothingToPay(job.auction!, job.won.host.id)
     job.state = 'failed'
     job.stopReason = reason
     job.endedAt = Date.now()
@@ -983,7 +1092,7 @@ export class Relay {
         ok =
           view.output !== undefined &&
           rh === resultHash(view.output) &&
-          Keypair.fromPublicKey(job.host.hostKey).verify(hostResultDigest(job.jobId, job.jobHash, rh), Buffer.from(String(view.sig), 'base64'))
+          Keypair.fromPublicKey(job.won!.host.hostKey).verify(hostResultDigest(job.jobId, job.jobHash, rh), Buffer.from(String(view.sig), 'base64'))
       } catch {
         ok = false
       }
@@ -1012,7 +1121,7 @@ export class Relay {
 
   /**
    * Settle up for a job that ended: sign its receipt and, if the host earned
-   * it, record the job and pay the host.
+   * it, pay the host.
    *
    * A failed job (no result, a result whose signature does not check out, or a
    * host that stopped answering or never stopped) costs the agent nothing and
@@ -1021,7 +1130,7 @@ export class Relay {
    */
   private async finalize(job: RelayJob, st: ChannelState): Promise<void> {
     const outcome = job.state as 'done' | 'stopped' | 'failed'
-    const price = job.host.pricePerSec
+    const { price, host } = job.won!
     job.endedAt = Date.now()
     if (outcome === 'failed') {
       st.failures.take()
@@ -1039,7 +1148,8 @@ export class Relay {
       v: 1,
       channel: job.channel,
       job: job.jobId,
-      hostId: job.host.id,
+      auction: job.auction!,
+      hostId: host.id,
       seconds: job.paidSeconds,
       pricePerSec: price.toString(),
       amount: amount.toString(),
@@ -1051,13 +1161,10 @@ export class Relay {
       outcome,
     })
     job.receipt = receipt
-    this.log(`job ${job.jobId} ${job.state} on host ${job.host.id}: ${job.paidSeconds}s, ${amount} stroops`)
+    this.log(`job ${job.jobId} ${job.state} on host ${host.id}: ${job.paidSeconds}s, ${amount} stroops`)
     // Only what was charged is kept and anchored. The agent gets the receipt either way.
     if (amount > 0n) st.receipts.push(receipt)
-    if (amount > 0n && outcome !== 'failed') {
-      const due = { v: 1 as const, job: job.jobId, hostId: job.host.id, owner: job.host.owner, seconds: job.paidSeconds, amount: amount.toString(), tries: 0 }
-      st.newDues.push({ ...due, id: `${job.jobId}.record`, kind: 'record' }, { ...due, id: `${job.jobId}.pay`, kind: 'pay' })
-    }
+    st.newDues.push({ v: 1, auction: job.auction!, hostId: host.id, seconds: outcome === 'failed' ? 0 : job.paidSeconds, tries: 0 })
     st.lastUsedAt = Date.now()
     await this.save(st)
   }
@@ -1067,12 +1174,13 @@ export class Relay {
     return {
       jobId: job.jobId,
       state: job.state,
-      hostId: job.host.id,
-      pricePerSec: job.host.pricePerSec.toString(),
+      auction: job.auction,
+      hostId: job.won?.host.id,
+      pricePerSec: job.won?.price.toString(),
       paidSeconds: job.paidSeconds,
       cumulative: st.cumulative.toString(),
       receipts: st.receipts.length,
-      payDueInMs: job.state === 'pending' ? 0 : paidUntil - Date.now(),
+      payDueInMs: job.startedAt === undefined ? 0 : paidUntil - Date.now(),
       output: job.output,
       resultHash: job.resultHash,
       stopReason: job.stopReason,
@@ -1123,8 +1231,8 @@ export class Relay {
     return this.withLock(channel, async () => {
       if (st.closed) throw new RelayError(409, 'channel is closed')
       await this.updateJob(st)
+      this.refuseIfBusy(st)
       const job = this.activeJob(st)
-      if (job?.state === 'running') throw new RelayError(409, 'a job is running on this channel')
       if (have !== st.receipts.length) throw new RelayError(409, `the relay holds ${st.receipts.length} receipts for this channel`)
       let last = st.receipts.at(-1)?.receipt.cumulative
       receipts.forEach((r: unknown, i) => {
@@ -1178,8 +1286,8 @@ export class Relay {
     return this.withLock(channel, async () => {
       if (st.closed) return st.closed
       await this.updateJob(st)
+      this.refuseIfBusy(st)
       const job = this.activeJob(st)
-      if (job?.state === 'running') throw new RelayError(409, 'a job is still running on this channel')
       if (receipts !== undefined && receipts !== st.receipts.length) throw new RelayError(409, `the relay holds ${st.receipts.length} receipts for this channel, not ${receipts}`)
       if (voucher) {
         if (voucher.amount !== st.cumulative) throw new RelayError(409, `the closing voucher must be for cumulative ${st.cumulative}`)
@@ -1286,7 +1394,7 @@ export class Relay {
       token: this.token,
       channelWasm: this.channelWasmHash,
       hostsOnline: this.hosts.online,
-      maxJobSeconds: Number.isFinite(this.maxJobSeconds) ? this.maxJobSeconds : null,
+      maxJobSeconds: this.maxJobSeconds,
     }
   }
 }
@@ -1294,5 +1402,11 @@ export class Relay {
 /** The host answered that it has no such job: it restarted, for example. */
 const hostForgot = (e: unknown) => e instanceof HostCallError && e.hostStatus === 404
 
-/** Five failed jobs in a row, then one every 10 seconds. */
-const newFailures = () => new TokenBucket(0.1, 5)
+/** Five jobs that come to nothing in a row, then one every 30 seconds. */
+const newFailures = () => new TokenBucket(1 / 30, 5)
+
+const savedWinner = ({ host, hostUrl, price }: Winner) => ({
+  host: { id: host.id, owner: host.owner, hostKey: host.hostKey, hardware: host.hardware },
+  hostUrl,
+  price: price.toString(),
+})

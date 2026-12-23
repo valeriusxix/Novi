@@ -4,7 +4,7 @@ import { hash, Keypair } from '@stellar/stellar-sdk'
  * A spend receipt, signed by the relay after each job.
  *
  * The renter keeps these. Together with the on-chain anchor (a Merkle root the
- * relay writes to the host registry) they let an auditor check what the
+ * relay writes to the market contract) they let an auditor check what the
  * renter's channel paid for, without anything about the renter or the job
  * contents being public. Only hashes of the job and the result appear here.
  */
@@ -14,11 +14,13 @@ export interface Receipt {
   channel: string
   /** Random job id from the relay. */
   job: string
-  /** Host registry id of the host that ran the job. */
+  /** The job's auction in the market contract, which shows the same host, price, seconds and job hash. */
+  auction: number
+  /** The market's id of the host that ran the job. */
   hostId: number
   /** Billed seconds. */
   seconds: number
-  /** Stroops per second at the time of the job. */
+  /** Stroops per second: the price the auction set. */
   pricePerSec: string
   /** Stroops charged for this job. */
   amount: string
@@ -27,7 +29,7 @@ export interface Receipt {
   /** Unix seconds. */
   startedAt: number
   endedAt: number
-  /** sha256 hex of the job spec the renter sent. */
+  /** The job's salted hash (`jobHash`), as in its auction. */
   jobHash: string
   /** sha256 hex of the output the host returned (of `null` when there is none). */
   resultHash: string
@@ -35,11 +37,9 @@ export interface Receipt {
    * How the job ended: done (a result the host signed), stopped (payment
    * ran out) or failed (no valid result: the renter is not charged and the
    * host is not paid, so `seconds` and `amount` are 0, unless the payer closed
-   * the channel meanwhile and the money had already moved). Receipts from
-   * before Dec 21 2026 did charge for failed jobs, and the oldest have no
-   * outcome.
+   * the channel meanwhile and the money had already moved).
    */
-  outcome?: 'done' | 'stopped' | 'failed'
+  outcome: 'done' | 'stopped' | 'failed'
 }
 
 export interface SignedReceipt {
@@ -109,12 +109,12 @@ export function receiptProblem(value: unknown): string | null {
   if (r.v !== 1) return 'unknown receipt version'
   if (typeof r.channel !== 'string' || !/^C[A-Z2-7]{55}$/.test(r.channel)) return 'channel is not a C... id'
   if (typeof r.job !== 'string' || !/^[\w-]{1,100}$/.test(r.job)) return 'job is not a job id'
-  for (const k of ['hostId', 'seconds', 'startedAt', 'endedAt']) if (!whole(r[k])) return `${k} is not a whole number`
+  for (const k of ['auction', 'hostId', 'seconds', 'startedAt', 'endedAt']) if (!whole(r[k])) return `${k} is not a whole number`
   for (const k of ['pricePerSec', 'amount', 'cumulative']) {
     if (typeof r[k] !== 'string' || !STROOPS.test(r[k])) return `${k} is not an amount in stroops`
   }
   for (const k of ['jobHash', 'resultHash']) if (typeof r[k] !== 'string' || !HASH.test(r[k])) return `${k} is not a sha256 hash`
-  if (r.outcome !== undefined && r.outcome !== 'done' && r.outcome !== 'stopped' && r.outcome !== 'failed') return 'unknown outcome'
+  if (r.outcome !== 'done' && r.outcome !== 'stopped' && r.outcome !== 'failed') return 'unknown outcome'
   return null
 }
 

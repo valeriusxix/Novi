@@ -3,6 +3,7 @@ import {
   AUTH_HEADER,
   BodyTooLargeError,
   clockProblem,
+  jobHash,
   parseAuthHeader,
   readBody,
   refuseAndClose,
@@ -11,10 +12,12 @@ import {
   verifyRequest,
   withRequestLimits,
 } from '../../../packages/core/src/index.ts'
+import type { JobSpec } from '../../../packages/core/src/index.ts'
+import type { Bidder } from './bidder.ts'
 import { HostError, type Host } from './host.ts'
 
 /** HTTP front for a Host. Only requests the relay signed for this host are served (plus GET /info). */
-export function hostHttp(host: Host, relayKey: string): Server {
+export function hostHttp(host: Host, relayKey: string, bidder: Pick<Bidder, 'hint' | 'claim'>): Server {
   const replay = new ReplayGuard()
   const self = host.key.publicKey()
 
@@ -45,19 +48,28 @@ export function hostHttp(host: Host, relayKey: string): Server {
       return send(401, { error: 'requests must be signed by the relay for this host' })
     }
     try {
-      send(200, host.view(route(req.method ?? '', path, body)))
+      send(200, await route(req.method ?? '', path, body))
     } catch (e) {
       if (!(e instanceof HostError)) throw e // ours: logged, and answered with a plain 500
       send(e.status, { error: e.message })
     }
   }
 
-  function route(method: string, path: string, body: string) {
+  async function route(method: string, path: string, body: string): Promise<unknown> {
     const data = parseBody(body)
-    if (method === 'POST' && path === '/jobs') return host.start(String(data.jobId), data.spec as never, Number(data.paidSeconds)) // checked there
+    if (method === 'POST' && path === '/auctions') {
+      bidder.hint(Number(data.auction))
+      return { ok: true }
+    }
+    if (method === 'POST' && path === '/jobs') {
+      const spec = data.spec as JobSpec // checked by `start`
+      const hash = jobHash(spec, String(data.salt))
+      await bidder.claim(Number(data.auction), hash)
+      return host.view(host.start(String(data.jobId), spec, hash, Number(data.paidSeconds)))
+    }
     const m = path.match(/^\/jobs\/([\w-]+)(\/pay)?$/)
-    if (m && method === 'POST' && m[2]) return host.pay(m[1], Number(data.paidSeconds))
-    if (m && method === 'GET' && !m[2]) return host.get(m[1])
+    if (m && method === 'POST' && m[2]) return host.view(host.pay(m[1], Number(data.paidSeconds)))
+    if (m && method === 'GET' && !m[2]) return host.view(host.get(m[1]))
     throw new HostError(405, 'no such request') // not a 404: that would mean the host has lost the job
   }
 

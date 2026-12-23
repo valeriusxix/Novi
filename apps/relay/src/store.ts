@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmod, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { receiptProblem, type SignedReceipt, type TxRef } from '../../../packages/core/src/index.ts'
+import { receiptProblem, type SignedReceipt } from '../../../packages/core/src/index.ts'
 import { errText } from './util.ts'
 
 /**
@@ -9,10 +9,9 @@ import { errText } from './util.ts'
  * collect, the receipts it still has to anchor, the job it is metering, and
  * what it owes to hosts. Without a store the relay keeps all this in memory.
  *
- * A job ends in this order: its payouts are saved, then its receipt, then the
- * channel without the job, and only then do the payouts start. So after a
- * crash at any point, a receipt without a saved payout means the payout was
- * made, and it is never made again.
+ * A job ends in this order: its payout is saved, then its receipt, then the
+ * channel without the job, and only then does the payout start. A payout can be
+ * tried again at any time, because the market contract pays for an auction once.
  */
 
 /** Amounts are stroops as decimal strings, signatures are base64. */
@@ -37,12 +36,14 @@ export interface SavedChannel {
 export interface SavedJob {
   jobId: string
   jobHash: string
-  host: { id: number; owner: string; hostKey: string; pricePerSec: string; hardware: string; verified: boolean }
+  auction: number
+  host: { id: number; owner: string; hostKey: string; hardware: string }
   hostUrl: string
+  price: string
+  maxSeconds: number
   cumulativeAtStart: string
   sigAtStart?: string
   paidSeconds: number
-  createdAt: number
   startedAt: number
 }
 
@@ -54,19 +55,14 @@ export interface ClosedChannel {
   total: string
 }
 
-/** One transaction owed after a job: recording it in the registry, or paying the host's owner. */
+/** An auction whose job is over, to be finished on chain. */
 export interface SavedDue {
   v: 1
-  id: string
-  job: string
-  kind: 'record' | 'pay'
+  auction: number
   hostId: number
-  owner: string
+  /** What the host is to be paid for. 0: nothing. */
   seconds: number
-  amount: string
   tries: number
-  /** The transaction sent for this, whose outcome is not known yet. */
-  sent?: TxRef
   /** Why the relay stopped trying. The file stays for the operator to look at, and a restart tries again. */
   gaveUp?: string
 }
@@ -78,7 +74,7 @@ export interface RelayStore {
   saveReceipts(channel: string, receipts: SignedReceipt[], saved: number): Promise<void>
   forgetChannel(channel: string): Promise<void>
   saveDue(due: SavedDue): Promise<void>
-  forgetDue(id: string): Promise<void>
+  forgetDue(auction: number): Promise<void>
 }
 
 /** Make a rename or a new file in `dir` survive a power cut. Not every platform can open a folder; there it is skipped. */
@@ -120,14 +116,14 @@ function checkChannel(value: unknown, channel: string): SavedChannel {
     s.channel === channel &&
     typeof s.commitmentKey === 'string' &&
     [s.deposited, s.withdrawn, s.cumulative].every((a) => AMOUNT.test(a)) &&
-    (s.job === undefined || (typeof s.job.jobId === 'string' && AMOUNT.test(s.job.cumulativeAtStart) && AMOUNT.test(s.job.host?.pricePerSec)))
+    (s.job === undefined || (typeof s.job.jobId === 'string' && Number.isInteger(s.job.auction) && AMOUNT.test(s.job.cumulativeAtStart) && AMOUNT.test(s.job.price)))
   if (!ok) throw new Error('not a saved channel')
   return s
 }
 
 function checkDue(value: unknown, id: string): SavedDue {
   const d = value as SavedDue
-  if (d?.v !== 1 || d.id !== id || (d.kind !== 'record' && d.kind !== 'pay') || !AMOUNT.test(d.amount)) throw new Error('not a saved payout')
+  if (d?.v !== 1 || String(d.auction) !== id || !Number.isInteger(d.hostId) || !Number.isInteger(d.seconds)) throw new Error('not a saved payout')
   return d
 }
 
@@ -135,7 +131,7 @@ function checkDue(value: unknown, id: string): SavedDue {
  * Keeps the state as files in one folder, readable only by the relay's user:
  * `channels/<id>.json` (replaced as a whole at every voucher),
  * `channels/<id>.receipts` (one receipt a line, only ever added to) and
- * `dues/<id>.json`.
+ * `dues/<auction>.json`.
  */
 export class FileStore implements RelayStore {
   private channels: string
@@ -247,11 +243,11 @@ export class FileStore implements RelayStore {
   }
 
   saveDue(due: SavedDue): Promise<void> {
-    return writeFileAtomic(join(this.dues, `${due.id}.json`), JSON.stringify(due))
+    return writeFileAtomic(join(this.dues, `${due.auction}.json`), JSON.stringify(due))
   }
 
-  async forgetDue(id: string): Promise<void> {
-    await rm(join(this.dues, `${id}.json`), { force: true })
+  async forgetDue(auction: number): Promise<void> {
+    await rm(join(this.dues, `${auction}.json`), { force: true })
     await syncDir(this.dues)
   }
 }

@@ -11,7 +11,7 @@ import {
   safeHandler,
   verifyRequest,
   withRequestLimits,
-  type JobSpec,
+  type JobOrder,
 } from '../../../packages/core/src/index.ts'
 import { ClientLimiter, clientAddress } from './limits.ts'
 import { Relay, RelayError } from './relay.ts'
@@ -19,7 +19,7 @@ import { Relay, RelayError } from './relay.ts'
 const CHANNEL = 'C[A-Z2-7]{55}'
 
 export interface RelayHttpOptions {
-  /** Let browsers on other origins call the relay (the dashboard's Rent page does). */
+  /** Let browsers on other origins call the relay (the site's rent page does). */
   cors?: boolean
   /** Behind a proxy: the header in which it puts the client's address (see `clientAddress`). */
   clientIpHeader?: string
@@ -38,7 +38,7 @@ export function relayHttp(relay: Relay, extraInfo: Record<string, unknown> = {},
   let warned = false
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    // Browsers (the dashboard's Rent page) call the relay from another origin. Every request
+    // Browsers (the site's rent page) call the relay from another origin. Every request
     // that touches a channel is signed, so any origin may call it.
     if (opts.cors) {
       res.setHeader('access-control-allow-origin', '*')
@@ -118,7 +118,7 @@ export function relayHttp(relay: Relay, extraInfo: Record<string, unknown> = {},
       const channel = String(data.channel)
       await relay.authorize(channel, signer, client)
       once()
-      return relay.createJob(channel, signer, data.spec as JobSpec, client) // checked there
+      return relay.createJob(channel, signer, data as unknown as JobOrder, client) // checked there
     }
     if ((m = path.match(/^\/jobs\/([\w-]+)(\/pay)?$/)) && method === (m[2] ? 'POST' : 'GET')) {
       const [, jobId, pays] = m

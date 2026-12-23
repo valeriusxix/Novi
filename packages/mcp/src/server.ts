@@ -4,7 +4,7 @@
  *   MARKET_RELAY_URL       relay to rent through
  *   MARKET_CHANNEL         the agent's one-way channel (C...), funded from the private pool
  *   MARKET_SESSION_SECRET  the channel's commitment key (S...); signs one voucher per second
- *   MARKET_REGISTRY        host registry (C...), for audits (optional)
+ *   MARKET_CONTRACT        the market contract (C...)
  *   MARKET_RPC_URL         Soroban RPC (optional, defaults to testnet; empty means unset)
  *   MARKET_RELAY_KEY       the relay's public key (G..., optional). Without it the relay's
  *                         key is taken from the channel's payee on chain.
@@ -25,7 +25,6 @@ import { z } from 'zod'
 import { envOr, JOB_LIMITS, requireEnv, rpcServer, stroopsToXlm, xlmToStroops } from '../../core/src/index.ts'
 import { MarketClient, type JobSpec } from '../../sdk/src/index.ts'
 
-const registry = envOr('MARKET_REGISTRY', '')
 // The model picks max_spend on each call, so these are the limits that hold whatever it picks.
 const maxPerJob = xlmToStroops(envOr('MARKET_MAX_PER_JOB', '0.5'))
 const maxTotal = xlmToStroops(envOr('MARKET_MAX_TOTAL', '2'))
@@ -34,6 +33,7 @@ const maxPricePerSec = envOr('MARKET_MAX_PRICE_PER_SEC', '0.05')
 const client = new MarketClient({
   relayUrl: requireEnv('MARKET_RELAY_URL'),
   channel: requireEnv('MARKET_CHANNEL'),
+  market: requireEnv('MARKET_CONTRACT'),
   key: Keypair.fromSecret(requireEnv('MARKET_SESSION_SECRET')),
   // Reads the channel on chain: its payee (the relay's key) and what it has paid out.
   server: rpcServer(),
@@ -76,16 +76,19 @@ server.registerTool(
   {
     title: 'Rent compute privately',
     description:
-      'Run a job on a rented compute host through the Relay, paid per second from a private Stellar payment channel. ' +
-      'The host never learns who you are. Payment stops, and the job with it, once max_spend is reached. ' +
-      'A job that failed is not charged. Returns the output, seconds billed, XLM spent and a relay-signed receipt. ' +
+      'Put a job up for auction among compute hosts and run it on the one that wins. Hosts send sealed prices, and the cheapest wins; ' +
+      'finding a host takes about 40 seconds. You pay per second from a private Stellar payment channel, and no host learns who you are. ' +
+      'Payment stops, and the job with it, once max_spend is reached. A job that failed is not charged. ' +
+      'Returns the output, seconds billed, XLM spent, the auction it was sold in and a relay-signed receipt. ' +
       `The owner caps each job at ${stroopsToXlm(maxPerJob)} XLM and all jobs together at ${stroopsToXlm(maxTotal)} XLM.`,
     inputSchema: {
       job: job.describe('The job: {kind:"primes",n} | {kind:"hash",input,rounds} | {kind:"generate",prompt,maxTokens}'),
-      max_spend: z.string().regex(/^\d+(\.\d{1,7})?$/).describe('Most XLM to spend on this job, e.g. "0.05"'),
+      max_spend: z.string().regex(/^\d+(\.\d{1,7})?$/).describe('Most XLM to spend on this job, e.g. "0.05". Hosts do not see it.'),
+      max_price_per_sec: z.string().regex(/^\d+(\.\d{1,7})?$/).optional().describe(`Most XLM to pay per second. Hosts see it and bid below it. Default and upper limit: ${maxPricePerSec}`),
+      max_seconds: z.number().int().min(1).max(3600).optional().describe('Longest the job may run. Hosts see it too. Default 60.'),
     },
   },
-  answer(async ({ job, max_spend }: { job: JobSpec; max_spend: string }) => {
+  answer(async ({ job, max_spend, max_price_per_sec, max_seconds }: { job: JobSpec; max_spend: string; max_price_per_sec?: string; max_seconds?: number }) => {
     const asked = xlmToStroops(max_spend)
     if (asked > maxPerJob) throw new Error(`max_spend ${max_spend} XLM is more than the ${stroopsToXlm(maxPerJob)} XLM the owner allows per job`)
     if (spentHere + asked > maxTotal)
@@ -94,7 +97,7 @@ server.registerTool(
     const before = client.spent
     let r
     try {
-      r = await client.rentCompute(job, { maxSpend: asked })
+      r = await client.rentCompute(job, { maxSpend: asked, maxPricePerSec: max_price_per_sec, maxSeconds: max_seconds })
     } finally {
       if (client.spent > before) spentHere += client.spent - before
     }
@@ -105,6 +108,7 @@ server.registerTool(
       seconds: r.seconds,
       spentXlm: r.spentXlm,
       pricePerSecXlm: r.pricePerSecXlm,
+      auction: r.auction,
       hostId: r.hostId,
       channelSpentXlm: stroopsToXlm(client.spent),
       receipt: r.receipt,
@@ -140,9 +144,8 @@ server.registerTool(
   },
   answer(async () => {
     const closed = await client.close()
-    if (!registry) return { closed }
     // The channel is closed by now, so a failed check must not look like a failed close.
-    const audit = await client.audit(rpcServer(), registry).then(
+    const audit = await client.audit().then(
       (a) => ({ ok: a.ok, count: a.count, total: a.total.toString(), problems: a.problems }),
       (e) => ({ error: `the receipts could not be checked: ${errorText(e)}` }),
     )

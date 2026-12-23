@@ -1,23 +1,20 @@
-interface TxTask {
-  fn: () => Promise<string>
-  resolve: (hash: string) => void
-  reject: (e: unknown) => void
-}
+type Task = () => Promise<void>
 
 /**
  * On-chain writes from the relay account go one at a time (one sequence
- * number). Urgent ones (settling a channel the payer is closing) go ahead of
- * routine ones (host payouts), so a settle never waits behind a backlog.
+ * number). Urgent ones (settling a channel the payer is closing, awarding an
+ * auction someone waits for) go ahead of routine ones (host payouts), so they
+ * never wait behind a backlog.
  */
 export class TxQueue {
-  private urgent: TxTask[] = []
-  private normal: TxTask[] = []
+  private urgent: Task[] = []
+  private normal: Task[] = []
   private running = false
   private waiters: (() => void)[] = []
 
-  run(fn: () => Promise<string>, urgent: boolean): Promise<string> {
-    return new Promise<string>((resolve, reject) => {
-      ;(urgent ? this.urgent : this.normal).push({ fn, resolve, reject })
+  run<T>(fn: () => Promise<T>, urgent: boolean): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      ;(urgent ? this.urgent : this.normal).push(() => fn().then(resolve, reject))
       void this.drain()
     })
   }
@@ -31,13 +28,7 @@ export class TxQueue {
   private async drain(): Promise<void> {
     if (this.running) return
     this.running = true
-    for (let t = this.urgent.shift() ?? this.normal.shift(); t; t = this.urgent.shift() ?? this.normal.shift()) {
-      try {
-        t.resolve(await t.fn())
-      } catch (e) {
-        t.reject(e)
-      }
-    }
+    for (let t = this.urgent.shift() ?? this.normal.shift(); t; t = this.urgent.shift() ?? this.normal.shift()) await t()
     this.running = false
     for (const w of this.waiters.splice(0)) w()
   }

@@ -16,5 +16,5 @@ await startRelay({
   address: '127.0.0.1',
   cors: false,
   allowPrivateHosts: envFlag('MARKET_PRIVATE_HOSTS', true),
-  defaults: { stateDir: fileURLToPath(new URL('../../../.market/relay', import.meta.url)), maxActiveJobs: 100, maxJobSeconds: 0 },
+  defaults: { stateDir: fileURLToPath(new URL('../../../.market/relay', import.meta.url)), maxActiveJobs: 100, maxJobSeconds: 3600 },
 })

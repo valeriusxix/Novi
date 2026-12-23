@@ -124,4 +124,14 @@ export function refundChannel(server: rpc.Server, payer: Keypair, channel: strin
   return invoke(server, payer, channel, 'refund')
 }
 
+/** The payee withdraws up to `amount` in all, on the payer's voucher. */
+export function settleChannel(server: rpc.Server, payee: Keypair, channel: string, amount: bigint, sig: Buffer): Promise<SentTx> {
+  return invoke(server, payee, channel, 'settle', [nativeToScVal(amount, { type: 'i128' }), xdr.ScVal.scvBytes(sig)])
+}
+
+/** `settleChannel`, and close the channel: the rest goes back to its payer. */
+export function closeChannel(server: rpc.Server, payee: Keypair, channel: string, amount: bigint, sig: Buffer): Promise<SentTx> {
+  return invoke(server, payee, channel, 'close', [nativeToScVal(amount, { type: 'i128' }), xdr.ScVal.scvBytes(sig)])
+}
+
 export type { SentTx }

@@ -50,8 +50,21 @@ export function validateJob(spec: unknown): string | null {
   }
 }
 
-export function jobHash(spec: JobSpec): string {
-  return sha256(canonical(spec)).toString('hex')
+/** A new salt for a job's hash: 32 random bytes, as hex. */
+export function newSalt(): string {
+  return Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(32))).toString('hex')
+}
+
+export const isSalt = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)
+
+/**
+ * A job's salted hash, as its auction shows it on chain and its receipt has it.
+ * It says nothing to anyone without the salt: a short job could otherwise be
+ * found by trying. The renter makes the salt, and the winning host gets it with
+ * the job, so both can check that this is the job that was auctioned.
+ */
+export function jobHash(spec: JobSpec, salt: string): string {
+  return sha256(canonical({ v: 1, salt, spec })).toString('hex')
 }
 
 export function resultHash(output: unknown): string {
@@ -63,14 +76,33 @@ export function hostResultDigest(jobId: string, jobHashHex: string, resultHashHe
   return sha256(canonical({ v: 1, job: jobId, jobHash: jobHashHex, resultHash: resultHashHex }))
 }
 
-export type JobState = 'pending' | 'running' | 'done' | 'stopped' | 'failed'
+/**
+ * bidding: its auction is on. pending: a host has won it, and it starts with the
+ * first voucher. The last three are how it ended.
+ */
+export type JobState = 'bidding' | 'pending' | 'running' | 'done' | 'stopped' | 'failed'
 
-/** What the relay tells the agent about a running job. */
+/** What an agent asks the relay for. */
+export interface JobOrder {
+  channel: string
+  spec: JobSpec
+  /** For the job's hash (`newSalt`). */
+  salt: string
+  /** The most to pay per second, in stroops. It is public, and hosts price below it. */
+  maxPricePerSec: string
+  /** The longest the job may run. Public too. */
+  maxSeconds: number
+}
+
+/** What the relay tells the agent about a job. */
 export interface JobStatus {
   jobId: string
   state: JobState
-  hostId: number
-  pricePerSec: string
+  /** The job's auction in the market contract, once that is open. */
+  auction?: number
+  /** The host that won, and what it is paid per second. */
+  hostId?: number
+  pricePerSec?: string
   /** Seconds the agent has paid for so far. */
   paidSeconds: number
   /** Channel cumulative (stroops) the relay holds a signature for. */

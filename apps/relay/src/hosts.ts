@@ -4,7 +4,7 @@ import type { HostInfo, RelayChain } from './chain.ts'
 import { checkHostUrl, type HostFetch, type PrivateHosts } from './hostFetch.ts'
 import { errText, RelayError, withTimeout } from './util.ts'
 
-/** If the registry cannot be read, go on with a list at most this old. */
+/** If the market cannot be read, go on with a list at most this old. */
 const LIST_MAX_STALE_MS = 5 * 60_000
 
 /** The host answered with an error, or (with no `status`) did not answer. */
@@ -17,7 +17,7 @@ export class HostCallError extends RelayError {
   }
 }
 
-/** The hosts in the registry, where each can be reached, and signed calls to them. */
+/** The hosts in the market, where each can be reached, and signed calls to them. */
 export class Hosts {
   private urls = new Map<string, { url: string; at: number }>() // host key -> where it last said it is
   private list?: { at: number; hosts: HostInfo[] }
@@ -60,7 +60,7 @@ export class Hosts {
   }
 
   /**
-   * The listed host with this key. The registry is re-read for an unknown key
+   * The listed host with this key. The list is re-read for an unknown key
    * at most every `announceRefreshMs`, so random keys cannot flood the RPC.
    */
   async listed(hostKey: string): Promise<HostInfo> {
@@ -68,7 +68,7 @@ export class Hosts {
     if (!host && !(this.list && Date.now() - this.list.at < this.opts.announceRefreshMs)) {
       host = (await this.load(true)).find((h) => h.hostKey === hostKey)
     }
-    if (!host) throw new RelayError(403, 'host key is not listed in the registry')
+    if (!host) throw new RelayError(403, 'host key is not listed in the market')
     return host
   }
 
@@ -89,7 +89,8 @@ export class Hosts {
     return host
   }
 
-  private where(hostKey: string): string | undefined {
+  /** Where a host is, if it has said so lately. */
+  where(hostKey: string): string | undefined {
     const known = this.urls.get(hostKey)
     return known && Date.now() - known.at < this.opts.staleMs ? known.url : undefined
   }
@@ -99,14 +100,21 @@ export class Hosts {
     return [...this.urls.keys()].filter((k) => this.where(k)).length
   }
 
-  /** The cheapest verified host that is online. */
-  async pick(): Promise<{ host: HostInfo; url: string }> {
-    const candidates = (await this.load())
-      .filter((h) => h.verified && this.where(h.hostKey))
-      .sort((a, b) => (a.pricePerSec < b.pricePerSec ? -1 : a.pricePerSec > b.pricePerSec ? 1 : a.id - b.id))
-    const host = candidates[0]
-    if (!host) throw new RelayError(503, 'no verified host is online')
-    return { host, url: this.where(host.hostKey)! }
+  async byId(id: number): Promise<HostInfo | undefined> {
+    const find = (list: HostInfo[]) => list.find((h) => h.id === id)
+    return find(await this.load()) ?? find(await this.load(true))
+  }
+
+  /**
+   * Let every host that is online know of an auction. Whether they bid is up to
+   * them: they read the terms on chain, and answer there.
+   */
+  async tell(auction: number): Promise<void> {
+    const online = (await this.load()).flatMap((host) => {
+      const url = this.where(host.hostKey)
+      return url ? [{ host, url }] : []
+    })
+    await Promise.allSettled(online.map(({ host, url }) => this.call(host, url, 'POST', '/auctions', { auction })))
   }
 
   /** Send a host no more jobs until it announces itself again. */

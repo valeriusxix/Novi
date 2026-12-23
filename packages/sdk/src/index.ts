@@ -1,4 +1,4 @@
-import { Address, Keypair, rpc } from '@stellar/stellar-sdk'
+import type { Keypair, rpc } from '@stellar/stellar-sdk'
 import {
   AUTH_HEADER,
   auditReceipts,
@@ -6,6 +6,8 @@ import {
   chargedReceipts,
   closeIsEffective,
   jobHash,
+  MarketContract,
+  newSalt,
   parseReceiptList,
   readChannel,
   refundChannel,
@@ -14,7 +16,6 @@ import {
   rpcServer,
   signCommitment,
   signRequest,
-  simulateCall,
   startClose,
   stroopsToXlm,
   TESTNET,
@@ -22,7 +23,9 @@ import {
   verifyCommitment,
   verifyReceipt,
   xlmToStroops,
+  type Auction,
   type AuditResult,
+  type JobOrder,
   type JobSpec,
   type JobStatus,
   type SignedReceipt,
@@ -40,6 +43,8 @@ export interface RentResult {
   /** Stroops paid for this job. */
   spent: string
   spentXlm: string
+  /** The auction it was sold in, in the market contract. */
+  auction: number
   hostId: number
   pricePerSecXlm: string
   resultHash?: string
@@ -59,6 +64,8 @@ export interface MarketClientOptions {
   channel: string
   /** The channel's commitment key: signs the per-second vouchers. */
   key: Keypair
+  /** The market contract (C...). What the relay says about an auction is checked there before anything is paid. */
+  market: string | MarketReader
   passphrase?: string
   /** Cumulative already committed on this channel (0 for a new channel). */
   cumulative?: bigint
@@ -66,7 +73,7 @@ export interface MarketClientOptions {
   payAheadMs?: number
   /**
    * The most this client pays for one second (stroops as bigint, or XLM as a
-   * string). A job quoted above it is refused before anything is signed.
+   * string). It is the ceiling of every auction, unless a job sets a lower one.
    */
   maxPricePerSec?: bigint | string
   pollMs?: number
@@ -83,6 +90,19 @@ export interface MarketClientOptions {
    * Defaults to testnet RPC.
    */
   server?: rpc.Server
+}
+
+/** What the client reads from the market contract. */
+export type MarketReader = Pick<MarketContract, 'auction' | 'anchor'>
+
+export interface RentOptions {
+  /** The most to spend on this job (stroops as bigint, or XLM as a string like "0.05"). Only you and the relay know it. */
+  maxSpend: bigint | string
+  /** The most to pay per second. Hosts see it, and bid below it. Default: the client's own `maxPricePerSec`. */
+  maxPricePerSec?: bigint | string
+  /** The longest the job may run. Hosts see it too. Default 60. */
+  maxSeconds?: number
+  onStatus?: (status: JobStatus) => void
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -106,6 +126,10 @@ const REQUEST_MS = 45_000
 const WAKE_MS = 90_000
 /** Closing sends two transactions and waits for both. */
 const CLOSE_MS = 240_000
+/** Longest an auction may take, with an hour of bidding at most and the transactions around it. */
+const AUCTION_MS = 65 * 60_000
+/** How long to wait for the chain to show what the relay says, or for a host to be paid. */
+const CHAIN_LAG_MS = 45_000
 /** How long to keep trying when a request fails for a reason that may pass. */
 const PATIENCE_MS = 20_000
 /** Answers that mean "not right now": too many requests, or the relay cannot reach a host or the chain, or is busy. */
@@ -115,6 +139,7 @@ const SECONDS_PER_LEDGER = 5
 /** What the relay holds for a channel. */
 interface ChannelSummary {
   cumulative: string
+  receipts: number
   sig: string | null
   closed?: ClosedChannel | null
 }
@@ -140,7 +165,9 @@ export interface ReclaimStep {
 /**
  * Rents compute through a market relay, one second at a time.
  *
- * Every second is paid with a signed cumulative voucher on the channel. The
+ * Each job goes up for auction. The client checks on chain that the host and
+ * the price the relay names are what the auction came to, which the market
+ * contract only records with a proof. Then it pays: every second is paid with a signed cumulative voucher on the channel. The
  * client never signs past `maxSpend` for a job, so the host stops the job
  * when the budget runs out. The relay's receipts are checked as they arrive
  * and kept for audit.
@@ -186,6 +213,7 @@ export class MarketClient {
   private relayKey?: string
   private pinnedRelayKey?: string
   private server?: rpc.Server
+  private market: MarketReader
   private queue: Promise<unknown> = Promise.resolve()
 
   constructor(opts: MarketClientOptions) {
@@ -195,10 +223,10 @@ export class MarketClient {
     this.passphrase = opts.passphrase ?? TESTNET.passphrase
     this.cumulative = opts.cumulative ?? 0n
     this.payAheadMs = opts.payAheadMs ?? 700
-    if (opts.maxPricePerSec !== undefined)
-      this.maxPricePerSec = typeof opts.maxPricePerSec === 'bigint' ? opts.maxPricePerSec : xlmToStroops(opts.maxPricePerSec)
+    if (opts.maxPricePerSec !== undefined) this.maxPricePerSec = stroops(opts.maxPricePerSec)
     this.pollMs = opts.pollMs ?? 200
     this.server = opts.server
+    this.market = typeof opts.market === 'string' ? new MarketContract(this.chainServer, opts.market) : opts.market
     this.pinnedRelayKey = opts.relayKey
   }
 
@@ -329,47 +357,88 @@ export class MarketClient {
   /**
    * Ask for a job. If the relay and this client do not agree on where the
    * channel is (another session used it, or the relay lost some of its
-   * records), sort that out first and ask once more.
+   * records), sort that out first.
    */
-  private async createJob(job: JobSpec): Promise<JobStatus> {
-    // 409: the channel's last job is still ending.
-    const create = () => this.patiently(() => this.call<JobStatus>('POST', '/jobs', { channel: this.channel, spec: job }), (e) => e.status === 409)
-    const agrees = (st: JobStatus) => BigInt(st.cumulative) === this.cumulative && (st.receipts === undefined || st.receipts === this.receipts.length)
-    if (this.inDoubt) await this.syncNow()
-    let st = await create()
-    if (!agrees(st)) {
-      await this.syncNow()
-      st = await create() // the relay replaces the job nobody has paid for yet
+  private async createJob(order: Omit<JobOrder, 'channel'>): Promise<JobStatus> {
+    if (!this.inDoubt) {
+      const { cumulative, receipts } = await this.call<ChannelSummary>('GET', `/channels/${this.channel}`)
+      this.inDoubt = BigInt(cumulative) !== this.cumulative || receipts !== this.receipts.length
     }
+    if (this.inDoubt) await this.syncNow()
+    // 409: the channel's last job is still ending.
+    const st = await this.patiently(() => this.call<JobStatus>('POST', '/jobs', { channel: this.channel, ...order }), (e) => e.status === 409)
     if (BigInt(st.cumulative) !== this.cumulative) {
       throw new Error(`relay says the channel is at ${st.cumulative} stroops, this client is at ${this.cumulative}`)
     }
     return st
   }
 
+  /** Wait until the job's auction is over. */
+  private async awaitHost(st: JobStatus, onStatus: (st: JobStatus) => void): Promise<JobStatus> {
+    const deadline = Date.now() + AUCTION_MS
+    while (st.state === 'bidding') {
+      if (Date.now() > deadline) throw new Error('the auction did not end in time')
+      await sleep(Math.max(this.pollMs, 500))
+      st = await this.call<JobStatus>('GET', `/jobs/${st.jobId}`)
+      onStatus(st)
+    }
+    if (st.state !== 'pending') throw new Error(`the job did not run, and was not charged: ${st.stopReason ?? 'no reason given'}`)
+    return st
+  }
+
   /**
-   * Run one job and pay for it by the second, never past `maxSpend`
-   * (stroops as bigint, or XLM as a string like "0.05"). A job that failed is
-   * not charged: its result has `state: 'failed'` and nothing spent.
+   * Check on chain that the relay's answer is how the auction ended: this very
+   * job, this host, this price. The contract only takes an outcome with a proof
+   * that it follows from the hosts' sealed bids, so the relay cannot make one up.
    */
-  rentCompute(job: JobSpec, opts: { maxSpend: bigint | string; onStatus?: (status: JobStatus) => void }): Promise<RentResult> {
+  private async checkAward(st: JobStatus, hash: string, maxPrice: bigint): Promise<Auction & { price: bigint }> {
+    const giveUpAt = Date.now() + CHAIN_LAG_MS / 3 // the relay drops a job that is not paid for after 30 seconds
+    for (;;) {
+      const auction = await this.market.auction(st.auction!).catch((e) => {
+        if (Date.now() > giveUpAt) throw e
+      })
+      if (auction && auction.state !== 'open') {
+        const { price, winner } = auction
+        if (auction.job !== hash) throw new Error(`auction ${auction.id} was not for this job`)
+        if (price === undefined || winner !== st.hostId || price.toString() !== st.pricePerSec) {
+          throw new Error(`the relay says host ${st.hostId} won at ${st.pricePerSec} stroops a second, but on chain auction ${auction.id} went to ${winner ?? 'nobody'} at ${price ?? 0}`)
+        }
+        if (price > maxPrice) throw new Error(`the auction came to ${stroopsToXlm(price)} XLM a second, more than the ${stroopsToXlm(maxPrice)} XLM this job may cost`)
+        return { ...auction, price }
+      }
+      if (Date.now() > giveUpAt) throw new Error(`auction ${st.auction} is not over on chain, whatever the relay says`)
+      await sleep(1000)
+    }
+  }
+
+  /**
+   * Have one job auctioned, run it on the host that won and pay for it by the
+   * second, never past `maxSpend`. A job that failed is not charged: its result
+   * has `state: 'failed'` and nothing spent. One that no host wanted for the
+   * price throws.
+   */
+  rentCompute(job: JobSpec, opts: RentOptions): Promise<RentResult> {
     return this.inTurn(() => this.runJob(job, opts))
   }
 
-  private async runJob(job: JobSpec, opts: { maxSpend: bigint | string; onStatus?: (status: JobStatus) => void }): Promise<RentResult> {
+  private async runJob(job: JobSpec, opts: RentOptions): Promise<RentResult> {
     const err = validateJob(job)
     if (err) throw new Error(err)
-    const maxSpend = typeof opts.maxSpend === 'bigint' ? opts.maxSpend : xlmToStroops(opts.maxSpend)
+    const maxSpend = stroops(opts.maxSpend)
+    const maxPrice = opts.maxPricePerSec === undefined ? this.maxPricePerSec : stroops(opts.maxPricePerSec)
+    if (maxPrice === undefined) throw new Error('set maxPricePerSec, the most to pay for one second')
+    if (this.maxPricePerSec !== undefined && maxPrice > this.maxPricePerSec) throw new Error(`this client pays at most ${stroopsToXlm(this.maxPricePerSec)} XLM a second`)
+    if (maxSpend < maxPrice) throw new Error(`max_spend ${stroopsToXlm(maxSpend)} XLM is less than one second at ${stroopsToXlm(maxPrice)} XLM`)
+    const maxSeconds = opts.maxSeconds ?? 60
+    const salt = newSalt()
+    const hash = jobHash(job, salt)
     const relayKey = await this.relayPublicKey()
 
-    let st = await this.createJob(job)
+    let st = await this.createJob({ spec: job, salt, maxPricePerSec: maxPrice.toString(), maxSeconds })
+    opts.onStatus?.(st)
     const { jobId } = st
-    const price = BigInt(st.pricePerSec)
-    if (price <= 0n) throw new Error(`relay quoted a price of ${st.pricePerSec}`)
-    if (this.maxPricePerSec !== undefined && price > this.maxPricePerSec)
-      throw new Error(`relay quoted ${stroopsToXlm(price)} XLM a second, more than the ${stroopsToXlm(this.maxPricePerSec)} XLM this client pays`)
-    const maxSeconds = Number(maxSpend / price)
-    if (maxSeconds < 1) throw new Error(`max_spend ${stroopsToXlm(maxSpend)} XLM is less than one second at ${stroopsToXlm(price)} XLM`)
+    st = await this.awaitHost(st, (s) => opts.onStatus?.(s))
+    const { price, id: auction } = await this.checkAward(st, hash, maxPrice)
 
     const startCumulative = this.cumulative
     const report = (s: JobStatus) => {
@@ -378,7 +447,8 @@ export class MarketClient {
     }
     // The budget is counted here, from what this client has signed, never from
     // what the relay reports: no voucher goes past startCumulative + maxSpend.
-    const cap = startCumulative + maxSpend
+    const mostSeconds = Math.min(Number(maxSpend / price), maxSeconds)
+    const cap = startCumulative + BigInt(mostSeconds) * price
     this.inDoubt = true // until the job has ended and its receipt checks out
     try {
       st = report(await this.payNext(jobId, price, cap))
@@ -389,7 +459,7 @@ export class MarketClient {
         const paid = Number((this.cumulative - startCumulative) / price)
         return Date.now() >= firstPaidAt + paid * 1000 - this.payAheadMs - 200
       }
-      const deadline = Date.now() + maxSeconds * 1000 + 30_000
+      const deadline = Date.now() + mostSeconds * 1000 + 30_000
       let stopPaying = false
       while (isOpen(st)) {
         if (Date.now() > deadline) throw new Error(`job ${jobId} did not end in time`)
@@ -412,7 +482,7 @@ export class MarketClient {
 
     const { receipt } = st
     if (!receipt) {
-      // A job that never started has none, and the relay goes back to where it was.
+      // A job that never started has none, and was not charged.
       if (st.state === 'failed' && this.cumulative === startCumulative) throw new Error(`the job did not run, and was not charged: ${st.stopReason ?? 'no reason given'}`)
       throw new Error('relay ended the job without a receipt')
     }
@@ -427,13 +497,14 @@ export class MarketClient {
     const expectedResult = st.state === 'done' ? resultHash(st.output) : resultHash(null)
     if (
       r.job !== jobId ||
-      r.jobHash !== jobHash(job) ||
+      r.auction !== auction ||
+      r.jobHash !== hash ||
       r.resultHash !== expectedResult ||
       (st.resultHash !== undefined && st.resultHash !== r.resultHash) ||
       r.hostId !== st.hostId ||
       r.seconds !== st.paidSeconds ||
       BigInt(r.pricePerSec) !== price ||
-      (r.outcome !== undefined && r.outcome !== st.state)
+      r.outcome !== st.state
     ) {
       throw new Error('receipt does not describe the job this client ran')
     }
@@ -448,7 +519,8 @@ export class MarketClient {
       seconds: st.paidSeconds,
       spent: spent.toString(),
       spentXlm: stroopsToXlm(spent),
-      hostId: st.hostId,
+      auction,
+      hostId: r.hostId,
       pricePerSecXlm: stroopsToXlm(price),
       resultHash: st.resultHash,
       stopReason: st.stopReason,
@@ -573,11 +645,19 @@ export class MarketClient {
     return { state: 'refunded', tx: (await refundChannel(server, this.key, this.channel)).hash }
   }
 
-  /** Check the kept receipts against the root the relay anchored in the host registry. */
-  async audit(server: rpc.Server, registry: string): Promise<AuditResult & { anchored?: { count: number; total: string; ledger: number } }> {
-    return auditChannel(server, registry, this.channel, await this.relayPublicKey(), this.receipts, this.key.publicKey())
+  /** Check the kept receipts against the chain. Hosts are paid a few seconds after a job, so this waits for the last one if it has to. */
+  async audit(): Promise<ChannelAudit> {
+    const relayKey = await this.relayPublicKey()
+    const giveUpAt = Date.now() + CHAIN_LAG_MS
+    for (;;) {
+      const audit = await auditChannel(this.market, this.channel, relayKey, this.receipts)
+      if (!audit.unfinished || Date.now() > giveUpAt) return audit
+      await sleep(2000)
+    }
   }
 }
+
+const stroops = (amount: bigint | string) => (typeof amount === 'bigint' ? amount : xlmToStroops(amount))
 
 const isOpen = (st: JobStatus) => st.state === 'pending' || st.state === 'running'
 
@@ -591,27 +671,44 @@ function endsPayment(e: unknown): boolean {
   return e instanceof RelayUnreachableError || (e instanceof RelayHttpError && [402, 409, ...PASSING].includes(e.status))
 }
 
-/** Audit a channel's receipts against the on-chain anchor. Anyone holding the receipts can run this. */
-export async function auditChannel(
-  server: rpc.Server,
-  registry: string,
-  channel: string,
-  relay: string,
-  receipts: SignedReceipt[],
-  sourceAccount: string,
-): Promise<AuditResult & { anchored?: { count: number; total: string; ledger: number } }> {
-  const anchor = (await simulateCall(server, sourceAccount, registry, 'anchor', [new Address(channel).toScVal()])) as
-    | { root: Uint8Array; count: number; total: bigint; ledger: number }
-    | null
-    | undefined
-  if (!anchor) {
-    const res = auditReceipts(receipts, { relay, channel })
-    return { ...res, ok: false, problems: [...res.problems, 'no receipts root is anchored for this channel'] }
+export interface ChannelAudit extends AuditResult {
+  anchored?: { count: number; total: string; ledger: number }
+  /** A host has not been paid for one of these jobs yet. */
+  unfinished: boolean
+}
+
+/**
+ * Audit a channel's receipts against the chain: they are the ones the relay
+ * anchored, and for each, the auction it names shows the same job, host and
+ * price, and that the host was paid for the same seconds. Anyone holding the
+ * receipts can run this.
+ */
+export async function auditChannel(market: MarketReader, channel: string, relay: string, receipts: SignedReceipt[]): Promise<ChannelAudit> {
+  const anchor = await market.anchor(channel)
+  const res = auditReceipts(receipts, { relay, channel, expectedRoot: anchor?.root.toString('hex') })
+  const problems = [...res.problems]
+  if (!anchor) problems.push('no receipts root is anchored for this channel')
+  else if (res.count !== anchor.count || res.total !== anchor.total) problems.push('receipt count or total differs from the anchor')
+
+  let unfinished = false
+  const seen = new Set<number>()
+  for (const { receipt: r } of chargedReceipts(receipts)) {
+    const problem = (what: string) => problems.push(`receipt for job ${r.job}: ${what}`)
+    if (seen.has(r.auction)) problem(`auction ${r.auction} is on another receipt too`)
+    seen.add(r.auction)
+    const a = await market.auction(r.auction).catch(() => undefined)
+    if (!a) problem(`auction ${r.auction} could not be read`)
+    else if (a.job !== r.jobHash || a.winner !== r.hostId || a.price?.toString() !== r.pricePerSec) problem(`auction ${r.auction} shows another job, host or price`)
+    else if (a.state === 'awarded' || a.state === 'accepted') {
+      unfinished = true
+      problem('the host is not paid yet')
+    } else if (r.outcome !== 'failed' && (a.state !== 'paid' || a.seconds !== r.seconds)) problem(`the host was paid for ${a.seconds} seconds`)
   }
-  const res = auditReceipts(receipts, { relay, channel, expectedRoot: Buffer.from(anchor.root).toString('hex') })
-  if (res.count !== Number(anchor.count) || res.total !== BigInt(String(anchor.total))) {
-    res.ok = false
-    res.problems.push('receipt count or total differs from the anchor')
+  return {
+    ...res,
+    ok: problems.length === 0,
+    problems,
+    unfinished,
+    anchored: anchor && { count: anchor.count, total: anchor.total.toString(), ledger: anchor.ledger },
   }
-  return { ...res, anchored: { count: Number(anchor.count), total: String(anchor.total), ledger: Number(anchor.ledger) } }
 }

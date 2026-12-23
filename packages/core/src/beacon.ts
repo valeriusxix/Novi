@@ -1,5 +1,6 @@
 import { bls12_381 as bls } from '@noble/curves/bls12-381.js'
 import { sha256 } from '@noble/hashes/sha2.js'
+import { envOr } from './network.ts'
 
 /**
  * The public random beacon that opens sealed prices.
@@ -29,6 +30,9 @@ export const QUICKNET: BeaconInfo = {
   genesis: 1_692_803_367,
   period: 3,
 }
+
+/** The beacon the market opens prices with: drand, or a stand-in on this machine (`MARKET_BEACON`, a BeaconInfo as JSON). */
+export const BEACON: BeaconInfo = envOr('MARKET_BEACON', '') ? (JSON.parse(envOr('MARKET_BEACON', '')) as BeaconInfo) : QUICKNET
 
 const DST = 'BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_'
 
@@ -64,7 +68,7 @@ export class Beacon {
   private known = new Map<bigint, string>()
 
   constructor(
-    readonly info: BeaconInfo = QUICKNET,
+    readonly info: BeaconInfo = BEACON,
     private fetchImpl: typeof fetch = fetch,
   ) {}
 

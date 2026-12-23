@@ -1,7 +1,7 @@
 import { fork, type ChildProcess } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Keypair } from '@stellar/stellar-sdk'
-import { hostResultDigest, jobHash, resultHash, validateJob, type JobSpec } from '../../../packages/core/src/index.ts'
+import { hostResultDigest, resultHash, validateJob, type JobSpec } from '../../../packages/core/src/index.ts'
 
 /**
  * A compute host. It knows nothing about who rents it: jobs arrive from
@@ -11,6 +11,7 @@ import { hostResultDigest, jobHash, resultHash, validateJob, type JobSpec } from
  */
 export interface HostJob {
   jobId: string
+  /** Salted, as in the job's auction. */
   jobHash: string
   startedAt: number
   endedAt?: number
@@ -98,7 +99,7 @@ export class Host {
     return this.model ? ['primes', 'hash', 'generate'] : ['primes', 'hash']
   }
 
-  start(jobId: string, spec: JobSpec, paidSeconds: number): HostJob {
+  start(jobId: string, spec: JobSpec, jobHash: string, paidSeconds: number): HostJob {
     const err = validateJob(spec)
     if (err) throw new HostError(400, err)
     if (this.jobs.has(jobId)) throw new HostError(409, 'job already exists')
@@ -106,7 +107,7 @@ export class Host {
     if (!this.kinds.includes(spec.kind)) throw new HostError(400, `this host does not run ${spec.kind} jobs`)
     if (this.running >= this.maxJobs) throw new HostError(503, 'this host is busy with other jobs')
     this.forgetOld()
-    const job: HostJob = { jobId, jobHash: jobHash(spec), startedAt: this.now(), paidSeconds, state: 'running' }
+    const job: HostJob = { jobId, jobHash, startedAt: this.now(), paidSeconds, state: 'running' }
     const worker = runner(spec, this.model)
     job.worker = worker
     const fail = (error: string) => {
@@ -117,7 +118,7 @@ export class Host {
       if (!msg.ok) return fail(msg.error ?? 'the job failed')
       job.output = msg.output
       job.resultHash = resultHash(msg.output)
-      job.sig = Buffer.from(this.key.sign(hostResultDigest(jobId, job.jobHash, job.resultHash))).toString('base64')
+      job.sig = Buffer.from(this.key.sign(hostResultDigest(jobId, jobHash, job.resultHash))).toString('base64')
       this.end(job, 'done')
     })
     // 'close' and not 'exit': only by then has everything the process sent been read.
@@ -134,7 +135,8 @@ export class Host {
     job.worker = undefined
   }
 
-  private get running(): number {
+  /** Jobs running right now. */
+  get running(): number {
     let n = 0
     for (const job of this.jobs.values()) if (job.state === 'running') n++
     return n
