@@ -9,7 +9,8 @@ const tag = new Uint8Array(32).fill(3).fill(0, 0, 1)
 const bid = (hostId: number, price: bigint): Slot => ({ hostId, opened: { price, salt: new Uint8Array(31).fill(hostId) } })
 
 /** That the contract takes these proofs is checked in contracts/market and, with this very code, by the local market test. */
-describe('the prover', () => {
+// A proof takes about a second, and more on a busy machine.
+describe('the prover', { timeout: 60_000 }, () => {
   it('clears by the rules', async () => {
     const res = await prover.prove({ tag, maxPrice: 100n, slots: [bid(4, 40n), bid(1, 25n), bid(9, 31n)] })
     expect(res).toMatchObject({ winner: 1, price: 31n })
