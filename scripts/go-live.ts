@@ -119,7 +119,7 @@ for (const { name, id } of deploys) {
     5,
   )
   if (status !== 'SUCCESS') throw new Error(`the ${name} did not start: Railway says ${status}. Its logs there say why`)
-  console.log(`  the ${name} runs`)
+  console.log(`  ${name}: running`)
 }
 await until(
   'an answer from the operator',

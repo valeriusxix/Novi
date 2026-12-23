@@ -164,7 +164,7 @@ If a key leaks, the admin calls `set_people` with new ones, for example in Stell
 | `packages/core` | Sealed bids and letters, the beacon, the score, and the contract's bindings |
 | `packages/sdk`, `packages/mcp` | For clients, hosts and agents |
 | `packages/runner` | Does the kinds of work a machine can check, each in a process of its own |
-| `apps/operator` | Opens the bids, awards jobs, minds the deadlines, takes x402 payments. It keeps nothing of its own: everything is in the contract |
+| `apps/operator` | Opens the bids, awards jobs, minds the deadlines, takes x402 payments, and pays for the contract's time on chain. It keeps nothing of its own: everything is in the contract |
 | `apps/host`, `apps/judge` | A host that runs by itself, and the judge |
 | `apps/site` | The market in the browser |
 | `tools/localnet` | The one-machine Stellar network for development |
