@@ -95,7 +95,7 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
   const { w, h } = size
   const place = useMemo(() => {
     const aside = wide && w > 960
-    const ring = aside ? Math.min(h * 0.37, w * 0.24) : Math.min(h * 0.4, w * 0.36)
+    const ring = aside ? Math.min(h * 0.37, w * 0.205) : Math.min(h * 0.4, w * 0.36)
     const [cx, cy] = [aside ? w * 0.715 : w / 2, h * 0.5]
     const slot = (i: number, r = ring) => {
       const angle = (-90 + 11.25 + ORDER[i] * (360 / SLOTS)) * (Math.PI / 180)
