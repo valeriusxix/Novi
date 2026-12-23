@@ -119,11 +119,11 @@ function Story({ a }: { a: Auction }) {
 }
 
 function Boxes({ a }: { a: Auction }) {
-  const boxes = useLive(
-    async () => new Map(await Promise.all(a.bids.map(async (b) => [b.hostId, await market.sealed(a.id, b.hostId).catch(() => undefined)] as const))),
+  const { data: boxes, failed } = useLive(
+    async () => new Map(await Promise.all(a.bids.map(async (b) => [b.hostId, await market.sealed(a.id, b.hostId)] as const))),
     () => 60_000,
     `${a.id}/${a.bids.length}`,
-  ).data
+  )
   return (
     <ul className="boxes">
       {a.bids.map((b) => {
@@ -136,7 +136,7 @@ function Boxes({ a }: { a: Auction }) {
               <span>{b.unreadable ? 'Left out: it could not be opened, and the evidence is on chain' : b.hostId === a.winner ? 'Won' : a.winner === undefined ? 'Sealed' : 'Lost, price not shown'}</span>
             </h3>
             <p className="mono hex">
-              <b>{hex(b.commitment)}</b> {box ? hex(box) : boxes ? 'The box has expired from the chain’s short-term storage.' : ''}
+              <b>{hex(b.commitment)}</b> {box ? hex(box) : boxes ? 'The box has expired from the chain’s short-term storage.' : failed ? 'The box could not be read just now.' : ''}
             </p>
           </li>
         )

@@ -9,7 +9,7 @@
  *   npm run local -- --stay  set up and keep only the network running
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, rmSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { LocalBeacon } from '../packages/core/src/index.ts'
@@ -17,12 +17,13 @@ import { ROOT, start, startScript, stopAll, until } from './lib/processes.ts'
 
 const RPC_PORT = 8000
 
+// Cargo only builds what has changed. The first time takes a few minutes.
 const build = (what: string, args: string[]) => {
-  console.log(`Building ${what} (the first time takes a few minutes)`)
+  console.log(`Building ${what}`)
   execFileSync(args[0], args.slice(1), { cwd: ROOT, stdio: 'inherit' })
 }
-if (!existsSync(`${ROOT}contracts/target/wasm32v1-none/release/market.wasm`)) build('the contracts', ['npm', 'run', '-s', 'build:contracts'])
-if (!existsSync(`${ROOT}tools/localnet/target/release/localnet`)) build('the local network', ['cargo', 'build', '--release', '--manifest-path', 'tools/localnet/Cargo.toml'])
+build('the contracts', ['npm', 'run', '-s', 'build:contracts'])
+build('the local network', ['cargo', 'build', '--release', '--manifest-path', 'tools/localnet/Cargo.toml'])
 
 const beacon = new LocalBeacon(Math.floor(Date.now() / 1000) - 3600, 1)
 const beaconServer = createServer((req, res) => {

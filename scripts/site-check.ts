@@ -18,11 +18,13 @@ const OUT = `${ROOT}.market/e2e/`
 const settings = serverSettings(load())
 const vite = [process.execPath, 'node_modules/vite/bin/vite.js']
 
+let closeBrowser: (() => Promise<unknown>) | undefined
+
 /** The part of the WebDriver protocol this needs. */
 async function openBrowser() {
   start('browser', [envOr('WEBDRIVER', `${envOr('CHROMEWEBDRIVER', '/usr/bin')}/chromedriver`), `--port=${DRIVER}`])
   const call = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
-    const res = await fetch(`http://127.0.0.1:${DRIVER}${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { 'content-type': 'application/json' } })
+    const res = await fetch(`http://127.0.0.1:${DRIVER}${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(60_000) })
     const { value } = (await res.json()) as { value: T & { error?: string; message?: string } }
     if (value?.error) throw new Error(`browser: ${value.message}`)
     return value
@@ -31,11 +33,11 @@ async function openBrowser() {
   const capabilities = { alwaysMatch: JSON.parse(envOr('WEBDRIVER_CAPABILITIES', JSON.stringify(chrome))) }
   const { sessionId } = await until('the browser', () => call<{ sessionId: string }>('POST', '/session', { capabilities }))
   const at = `/session/${sessionId}`
+  closeBrowser = () => call('DELETE', at)
   return {
     go: (path: string) => call('POST', `${at}/url`, { url: `http://localhost:${SITE}/${path}` }),
     js: <T>(script: string) => call<T>('POST', `${at}/execute/sync`, { script, args: [] }),
     picture: async (name: string) => writeFileSync(`${OUT}site-${name}.png`, Buffer.from(await call<string>('GET', `${at}/screenshot`), 'base64')),
-    close: () => call('DELETE', at),
   }
 }
 
@@ -89,7 +91,6 @@ async function main() {
   await page.go(newest)
   await see(/Every transaction[\s\S]*wins, and the contract checks the proof[\s\S]*is paid/, 90)
   await page.picture('auction')
-  await page.close()
   console.log('The site works, from an empty wallet to checked receipts.')
 }
 
@@ -99,5 +100,7 @@ try {
   console.error(e instanceof Error ? e.message : e)
   process.exitCode = 1
 } finally {
+  await closeBrowser?.().catch(() => undefined) // or it stays behind when its driver stops
   stopAll()
 }
+process.exit()

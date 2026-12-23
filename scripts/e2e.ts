@@ -107,7 +107,8 @@ async function main() {
 
   console.log(`1. Start the relay and ${s.hosts.length} hosts`)
   startScript('relay', 'apps/relay/src/main.ts', { MARKET_RELAY_SECRET: relay.secret(), MARKET_CONTRACT: market.id, PORT: String(RELAY_PORT) })
-  s.hosts.forEach((h) =>
+  const online = (n: number) => until(`${n} hosts at the relay`, async () => ((await (await fetch(`${RELAY_URL}/info`)).json()) as { hostsOnline: number }).hostsOnline >= n, 180)
+  for (const [i, h] of s.hosts.entries()) {
     startScript(`host ${h.id}`, 'apps/host/src/main.ts', {
       MARKET_HOST_SECRET: h.key,
       MARKET_CONTRACT: market.id,
@@ -115,10 +116,10 @@ async function main() {
       MARKET_RELAY_KEY: relay.publicKey(),
       MARKET_RELAY_URL: RELAY_URL,
       PORT: String(RELAY_PORT + 1 + h.id!),
-    }),
-  )
-  const online = async () => ((await (await fetch(`${RELAY_URL}/info`)).json()) as { hostsOnline: number }).hostsOnline === s.hosts.length
-  await until('hosts at the relay', online, 180) // a model may have to be downloaded first
+    })
+    if (i === 0 && process.env.MARKET_HOST_MODEL) await online(1) // it downloads the model for all of them
+  }
+  await online(s.hosts.length)
 
   console.log('2. Fund a fresh session account and open a channel to the relay')
   let session: Keypair
@@ -194,6 +195,7 @@ async function main() {
   if (process.env.MARKET_HOST_MODEL) {
     results.generate = await agent.rentCompute({ kind: 'generate', prompt: 'Stellar is a network that', maxTokens: 24 }, { maxSpend: '0.3' })
     show('small language model', results.generate)
+    await showAuction(market, results.generate, s.hosts)
   }
 
   console.log('5. Close the channel and audit the receipts')

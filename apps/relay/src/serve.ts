@@ -28,13 +28,13 @@ const relayKey = Keypair.fromSecret(requireEnv('MARKET_RELAY_SECRET')).publicKey
 const market = new MarketContract(rpcServer(), requireEnv('MARKET_CONTRACT'))
 const wanted = JSON.parse(requireEnv('MARKET_HOSTS')) as { secret: string; price: string }[]
 
-const hosts = await Promise.all(
-  wanted.map(async ({ secret, price }, i) => {
-    const key = Keypair.fromSecret(secret)
-    const log = (msg: string) => console.log(`[host ${i + 1}] ${msg}`)
-    return { key, ...(await startHost({ key, market, relayKey, price, port: 0, model: envOr('MARKET_HOST_MODEL', ''), maxJobs: 2, log })) }
-  }),
-)
+// One after the other: the first one to need a model downloads it, and the rest find it there.
+const hosts: ({ key: Keypair } & Awaited<ReturnType<typeof startHost>>)[] = []
+for (const { secret, price } of wanted) {
+  const key = Keypair.fromSecret(secret)
+  const log = (msg: string) => console.log(`[${key.publicKey().slice(0, 6)}] ${msg}`)
+  hosts.push({ key, ...(await startHost({ key, market, relayKey, price, port: 0, model: envOr('MARKET_HOST_MODEL', ''), maxJobs: 2, log })) })
+}
 
 const onRailway = envOr('RAILWAY_ENVIRONMENT_ID', '') !== ''
 const { relay } = await startRelay({
