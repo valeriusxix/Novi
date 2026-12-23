@@ -4,7 +4,8 @@
  * end-to-end run as on testnet. Needs Rust and no internet.
  *
  *   npm run local            set up, run everything end to end, stop
- *   npm run local -- --stay  set up and keep the network running, to try things out
+ *   npm run local -- --site  set up, then keep a relay, five hosts and the site running
+ *   npm run local -- --stay  set up and keep only the network running
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, rmSync } from 'node:fs'
@@ -41,6 +42,8 @@ Object.assign(process.env, {
   MARKET_E2E_FUND: 'plain', // the private pool is on testnet
 })
 rmSync(`${ROOT}.market/local.json`, { force: true }) // the network starts empty
+// Read only now, because it goes by the settings above.
+const { load } = await import('./lib/state.ts')
 
 const run = (name: string, file: string) =>
   new Promise<void>((resolve, reject) => startScript(name, file).on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${name} failed`)))))
@@ -53,6 +56,23 @@ try {
   start('network', [`${ROOT}tools/localnet/target/release/localnet`, String(RPC_PORT), '1000'])
   await until('the local network', () => fetch(process.env.MARKET_RPC_URL!).then((r) => r.ok))
   await run('setup', 'scripts/setup.ts')
+  if (process.argv.includes('--site')) {
+    const { market, keys, hosts } = load()
+    startScript('relay', 'apps/relay/src/serve.ts', {
+      MARKET_RELAY_SECRET: keys.relay!,
+      MARKET_CONTRACT: market!.id,
+      MARKET_HOSTS: JSON.stringify(hosts.map((h) => ({ secret: h.key, price: h.price }))),
+      PORT: '8787',
+    })
+    start('site', ['npm', 'run', '-s', 'dev', '-w', '@market/site'], {
+      VITE_MARKET_CONTRACT: market!.id,
+      VITE_MARKET_RELAY_URL: 'http://127.0.0.1:8787',
+      VITE_MARKET_RPC_URL: process.env.MARKET_RPC_URL!,
+      VITE_MARKET_FRIENDBOT_URL: process.env.MARKET_FRIENDBOT_URL!,
+      VITE_MARKET_BEACON: process.env.MARKET_BEACON!,
+    })
+    await new Promise(() => undefined)
+  }
   if (process.argv.includes('--stay')) {
     console.log('\nThe network is up. In another terminal, set these and run what you like:')
     for (const [k, v] of Object.entries(process.env)) if (k.startsWith('MARKET_')) console.log(`export ${k}='${v}'`)

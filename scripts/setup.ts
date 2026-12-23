@@ -26,11 +26,11 @@ import {
 import { key, load, logTx, save } from './lib/state.ts'
 
 const DEMO_HOSTS = [
-  { hardware: 'Demo host 1 (attestation mocked)', price: '0.004' },
-  { hardware: 'Demo host 2 (attestation mocked)', price: '0.005' },
-  { hardware: 'Demo host 3 (attestation mocked)', price: '0.0062' },
-  { hardware: 'Demo host 4 (attestation mocked)', price: '0.0075' },
-  { hardware: 'Demo host 5 (attestation mocked)', price: '0.009' },
+  { hardware: 'Demo host (attestation mocked)', price: '0.004' },
+  { hardware: 'Demo host (attestation mocked)', price: '0.005' },
+  { hardware: 'Demo host (attestation mocked)', price: '0.0062' },
+  { hardware: 'Demo host (attestation mocked)', price: '0.0075' },
+  { hardware: 'Demo host (attestation mocked)', price: '0.009' },
 ]
 /** What a host that wins and does not show up loses. */
 const STAKE = xlmToStroops('5')

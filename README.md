@@ -52,6 +52,8 @@ npm run local
 
 It starts a relay and five hosts, has an agent rent from them, and checks every step on chain. Two more hosts misbehave: one wins and never shows up, one sends a bid that cannot be opened.
 
+To see it in a browser and rent something yourself, run `npm run local -- --site` and open <http://localhost:5173>.
+
 The same run on testnet, with the real beacon and the private pool:
 
 ```sh
@@ -87,6 +89,7 @@ Register a key in the market contract with a bond, get it verified, and run `npm
 | `packages/core` | Sealed bids, the beacon, receipts, vouchers and the contract's bindings |
 | `packages/sdk`, `packages/mcp` | For agents |
 | `apps/relay`, `apps/host` | The two servers |
+| `apps/site` | The market in the browser: live auctions, renting, checking receipts |
 | `tools/localnet` | The one-machine Stellar network for development |
 | `tools/private-fund` | Funds a session account through the private pool |
 
