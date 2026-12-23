@@ -124,7 +124,7 @@ function Jobs({ jobs }: { jobs: Live<Job[]> }) {
             Read straight from the market contract <OnChain kind="contract" id={MARKET} />. A dark moon is a sealed bid, the lit one won.
           </p>
           <div className="scroll">
-            <table>
+            <table className="cards">
               <thead>
                 <tr>
                   <th>Job</th>
@@ -139,19 +139,19 @@ function Jobs({ jobs }: { jobs: Live<Job[]> }) {
               <tbody>
                 {rest.map((j) => (
                   <tr key={j.id} className={isOver(j.state) ? undefined : 'live'}>
-                    <td>
+                    <td data-name="Job">
                       <a className="row-link" href={`#/job/${j.id}`}>
                         {j.id}
                       </a>
                     </td>
                     <td className="say">{j.terms.summary}</td>
-                    <td>
+                    <td data-name="Bids">
                       <Bids of={j} />
                     </td>
-                    <td className="n mono">{j.budget === undefined ? <span className="muted">sealed</span> : xlm(j.budget)}</td>
-                    <td className="n mono">{j.winner ? xlm(j.winner.price) : <span className="muted">none</span>}</td>
-                    <td>{standing(j, now)}</td>
-                    <td className="n muted">{ago(j.openedAt, now)}</td>
+                    <td className="n mono" data-name="Budget">{j.budget === undefined ? <span className="muted">sealed</span> : xlm(j.budget)}</td>
+                    <td className="n mono" data-name="Won for">{j.winner ? xlm(j.winner.price) : <span className="muted">none</span>}</td>
+                    <td data-name="Result">{standing(j, now)}</td>
+                    <td className="n muted spare" data-name="Posted">{ago(j.openedAt, now)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -171,7 +171,7 @@ function Hosts({ hosts }: { hosts: Live<MarketHost[]> }) {
       <p className="lead">Clients rate each job, and the contract keeps the score. A missed deadline counts twice, costs the deposit, and three of them shut a host out for a month.</p>
       {list?.length ? (
         <div className="scroll">
-          <table>
+          <table className="cards">
             <thead>
               <tr>
                 <th>Host</th>
@@ -186,20 +186,22 @@ function Hosts({ hosts }: { hosts: Live<MarketHost[]> }) {
             <tbody>
               {list.map((h) => (
                 <tr key={h.id}>
-                  <td>
-                    <OnChain kind="account" id={h.account}>
-                      {h.name}
-                    </OnChain>{' '}
-                    <span className="muted">{h.id}</span>
+                  <td data-name="Host">
+                    <span>
+                      <OnChain kind="account" id={h.account}>
+                        {h.name}
+                      </OnChain>{' '}
+                      <span className="muted">{h.id}</span>
+                    </span>
                   </td>
-                  <td>{h.hardware}</td>
-                  <td>
+                  <td data-name="Works with">{h.hardware}</td>
+                  <td data-name="Rating">
                     <Rating of={h.rating} />
                   </td>
-                  <td className="n mono">{h.done}</td>
-                  <td className="n mono">{h.missed}</td>
-                  <td className="n mono">{h.handedBack}</td>
-                  <td className="n mono">{xlm(h.earned)}</td>
+                  <td className="n mono" data-name="Done">{h.done}</td>
+                  <td className="n mono" data-name="Missed">{h.missed}</td>
+                  <td className="n mono spare" data-name="Handed back">{h.handedBack}</td>
+                  <td className="n mono" data-name="Earned">{xlm(h.earned)}</td>
                 </tr>
               ))}
             </tbody>
@@ -246,7 +248,7 @@ function How() {
       </ol>
       <h2 className="second-title">Who can see what</h2>
       <div className="scroll">
-        <table className="who">
+        <table className="who cards">
           <thead>
             <tr>
               <th />
@@ -260,7 +262,7 @@ function How() {
               <tr key={what}>
                 <th scope="row">{what}</th>
                 {seen.map(([phase, text], i) => (
-                  <td key={i}>
+                  <td key={i} data-name={['Anyone', 'Hosts', 'The operator'][i]}>
                     <span className="seen">
                       <Phase of={phase} />
                       {text}

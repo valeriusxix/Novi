@@ -304,6 +304,19 @@ fn a_silent_client_has_approved() {
 // ── Letting a job down ───────────────────────────────────────────────────────
 
 #[test]
+fn a_miss_counts_in_full_however_little_the_host_asked() {
+    let s = setup(1);
+    let job = s.post();
+    s.bid(job, 0, 1, 10, false);
+    s.pass(60);
+    assert_eq!(s.award(job, &[Some((1, 10))], &[]), 0);
+    s.pass(11);
+    s.market.expire(&job);
+    assert_eq!(s.market.host(&0).rating, 250);
+    assert_eq!(s.state(job), State::Missed);
+}
+
+#[test]
 fn a_host_that_misses_its_time_loses_its_deposit_and_the_next_one_takes_over() {
     let s = setup(3);
     let offers = [(4_000, 100), (6_000, 200), (7_000, 100)];

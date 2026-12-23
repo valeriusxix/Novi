@@ -641,7 +641,8 @@ impl Market {
             host.strikes = 0;
             host.suspended_until = env.ledger().timestamp() + SUSPENDED_FOR;
         }
-        rate(env, host, j.price as i128, 0, MISS_WEIGHT);
+        // In full, however little it asked: or who bids next to nothing could let everyone down for free.
+        rate(env, host, i128::MAX, 0, MISS_WEIGHT);
         save_host(env, host);
         pay_out(env, &j.client, j.deposit / 2);
         sink(env, j.deposit - j.deposit / 2);

@@ -24,7 +24,7 @@ export function WorkPage() {
       <h2>Jobs that take bids</h2>
       {open.length ? (
         <div className="scroll">
-          <table>
+          <table className="cards">
             <thead>
               <tr>
                 <th>Job</th>
@@ -38,11 +38,11 @@ export function WorkPage() {
             <tbody>
               {open.map((j) => (
                 <tr key={j.id}>
-                  <td className="mono">{j.id}</td>
+                  <td className="mono" data-name="Job">{j.id}</td>
                   <td className="say">{j.terms.summary}</td>
-                  <td className="n">{span(j.terms.closesAt - now)}</td>
-                  <td className="n">up to {span(j.terms.maxTime)}</td>
-                  <td className="n mono">{xlm(j.deposit)}</td>
+                  <td className="n" data-name="Bidding ends in">{span(j.terms.closesAt - now)}</td>
+                  <td className="n" data-name="Time for the work">up to {span(j.terms.maxTime)}</td>
+                  <td className="n mono" data-name="Your deposit">{xlm(j.deposit)}</td>
                   <td className="n">
                     <a href={`#/job/${j.id}`}>{me.bid(j.id) ? 'See your bid' : 'Bid'}</a>
                   </td>

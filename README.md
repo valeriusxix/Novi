@@ -25,7 +25,7 @@ And when it goes wrong:
 
 | | |
 |---|---|
-| The winner misses the deadline it named | It loses its deposit: half to the client, half destroyed, so that nobody profits from posting jobs that cannot be done. It counts twice in its rating, and three of them, with no good jobs to make up for it, shut a host out for 30 days. The next best bid takes over, if its host said it would stand by |
+| The winner misses the deadline it named | It loses its deposit: half to the client, half destroyed, so that nobody profits from posting jobs that cannot be done. In its rating it counts as two jobs with no stars at all, however little it had asked, and three of them, with no good jobs to make up for it, shut a host out for 30 days. The next best bid takes over, if its host said it would stand by |
 | The winner cannot do it after all | It can hand the job back within a tenth of its time (at least a minute). It keeps the deposit, and it shows in its record |
 | The client rejects the result | It puts up a deposit as large as the host's. A judge decides who loses theirs. If the judge is silent for three days, the price is split |
 | Nobody bids, or every bid is over the budget | The client has its money back |
@@ -61,7 +61,7 @@ The sealed budget and bids are Poseidon commitments, and the award is a BN254 pr
 - **The judge is a stand-in.** It does the work again and compares, which settles jobs with one right answer. About work in words it says nothing, and the price is split. A real market would have people here, or a vote.
 - **Hardware checks are mocked.** An admin key marks the demo hosts as verified. The market never uses that mark to pick a winner.
 - **The proof's setup** was made once, by one machine (`zk/setup`). Whoever kept its secret numbers could forge a proof. They were thrown away, but you only have our word for it. A real launch needs a ceremony with many people.
-- **Ratings can be bought,** at a price: a host can post jobs for itself. A fee of 1% of each payment, which goes to nobody, makes that cost something, and small jobs count for less. It is not enough for a market with real money.
+- **Ratings can be bought,** at a price: a host can post jobs for itself. A fee of 1% of each payment, which goes to nobody, makes that cost something, and good marks for small jobs count for less. It is not enough for a market with real money.
 - **Bidding can be crowded out.** A job takes 16 bids, because the proof is made for that many. Somebody with many accounts could fill them, at the cost of having the deposits locked.
 - **The demo hosts are ours.** They have accounts and prices of their own, and bid through the contract like anyone else.
 - Nothing here has been audited.

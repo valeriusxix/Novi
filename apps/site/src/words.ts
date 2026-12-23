@@ -62,7 +62,7 @@ export function ago(unixSeconds: number, now = Date.now() / 1000): string {
   return `${count(Math.floor(s / 86_400), 'day')} ago`
 }
 
-export const clock = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+export const clock = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }).replace(' ', '\u00a0')
 export const day = (unixSeconds: number) => new Date(unixSeconds * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' })
 
 export const sentence = (s: string) => {

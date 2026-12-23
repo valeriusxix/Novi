@@ -101,19 +101,21 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
       const angle = (-90 + 11.25 + ORDER[i] * (360 / SLOTS)) * (Math.PI / 180)
       return { x: cx + Math.cos(angle) * r, y: cy + Math.sin(angle) * r, right: Math.cos(angle) }
     }
-    return { ring, cx, cy, slot }
+    // On a phone the names go above and below the moons, and the winner makes room for its own inside the ring.
+    const narrow = w < 520
+    return { ring, cx, cy, slot, narrow, sun: ring * (narrow ? 0.54 : 0.62), moon: ring * 0.115 }
   }, [w, h, wide])
 
   const { bids, winner } = shown
   const key = `${w}x${h}|${bids.map((b) => b.hostId).join()}|${winner ?? ''}|${shown.lit ?? ''}`
   useEffect(() => {
     if (!painter.current || !w || !h) return
-    const { ring, cx, cy, slot } = place
+    const { cx, cy, slot, sun, moon } = place
     const known = bodies.current
     const goal = new Map<number, Body>()
     bids.forEach(({ hostId }, i) => {
       const won = hostId === winner
-      goal.set(hostId, won ? { hostId, x: cx, y: cy, r: ring * 0.62, lit: shown.lit ?? 1, alpha: 1 } : { hostId, ...slot(i), r: ring * 0.115, lit: 0, alpha: 1 })
+      goal.set(hostId, won ? { hostId, x: cx, y: cy, r: sun, lit: shown.lit ?? 1, alpha: 1 } : { hostId, ...slot(i), r: moon, lit: 0, alpha: 1 })
     })
     const from = new Map<number, Body>()
     for (const [id, to] of goal) from.set(id, known.get(id) ?? { ...to, r: to.r * 0.7, lit: 0, alpha: 0 })
@@ -154,9 +156,9 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
           {plain &&
             bids.map(({ hostId }, i) =>
               hostId === winner ? (
-                <circle key={hostId} cx={place.cx} cy={place.cy} r={place.ring * 0.62} className={(shown.lit ?? 1) < 0.3 ? 'moon-dark' : 'moon-full'} />
+                <circle key={hostId} cx={place.cx} cy={place.cy} r={place.sun} className={(shown.lit ?? 1) < 0.3 ? 'moon-dark' : 'moon-full'} />
               ) : (
-                <circle key={hostId} cx={place.slot(i).x} cy={place.slot(i).y} r={place.ring * 0.115} className="moon-dark" />
+                <circle key={hostId} cx={place.slot(i).x} cy={place.slot(i).y} r={place.moon} className="moon-dark" />
               ),
             )}
         </svg>
@@ -165,16 +167,19 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
       {w > 0 &&
         bids.map(({ hostId, out }, i) => {
           if (hostId === winner) return null
-          const { x, y, right } = place.slot(i, place.ring * 1.19)
+          const { x, y, right } = place.slot(i, place.narrow ? place.ring : place.ring * 1.19)
+          const at = place.narrow
+            ? { left: x, top: y + (y < place.cy ? -1 : 1) * (place.moon + 14), transform: 'translate(-50%, -50%)' }
+            : { left: x, top: y, transform: `translate(${right > 0 ? '0' : '-100%'}, -50%)` }
           return (
-            <span key={hostId} className="moon-name" style={{ left: x, top: y, transform: `translate(${right > 0 ? '0' : '-100%'}, -50%)` }}>
+            <span key={hostId} className="moon-name" style={at}>
               Host {hostId}
               {out && <em>{out}</em>}
             </span>
           )
         })}
       {winner !== undefined && w > 0 && (
-        <span className="moon-name winner" style={{ left: place.cx, top: place.cy + place.ring * 0.62 + 20 }}>
+        <span className="moon-name winner" style={{ left: place.cx, top: place.cy + place.sun + (place.narrow ? 16 : 20) }}>
           Host {winner} {shown.caption}
         </span>
       )}
