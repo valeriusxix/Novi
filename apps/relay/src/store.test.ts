@@ -26,6 +26,7 @@ const receipt = (channel: string, n: number): SignedReceipt =>
     v: 1,
     channel,
     job: `job-${n}`,
+    auction: n,
     hostId: 0,
     seconds: 1,
     pricePerSec: '5',
@@ -48,7 +49,7 @@ const saved = (channel: string, over: Partial<SavedChannel> = {}): SavedChannel 
   lastUsedAt: 1,
   ...over,
 })
-const due = (id: string): SavedDue => ({ v: 1, id, job: 'job-1', kind: 'pay', hostId: 0, owner: 'G', seconds: 1, amount: '5', tries: 0 })
+const due = (auction: number): SavedDue => ({ v: 1, auction, hostId: 0, seconds: 1, tries: 0 })
 /** What another relay process finds in the same folder. */
 const reload = () => new FileStore(dir, (m) => log.push(m)).load()
 const channelFile = (name: string) => join(dir, 'channels', name)
@@ -62,10 +63,10 @@ describe('the state folder', () => {
     await store.saveReceipts(id, receipts, 0)
     receipts.push(receipt(id, 3))
     await store.saveReceipts(id, receipts, 2) // only the new one is written
-    await store.saveDue(due('job-1.pay'))
-    expect(await reload()).toEqual({ channels: [{ state, receipts }], dues: [due('job-1.pay')] })
+    await store.saveDue(due(12))
+    expect(await reload()).toEqual({ channels: [{ state, receipts }], dues: [due(12)] })
 
-    await store.forgetDue('job-1.pay')
+    await store.forgetDue(12)
     await store.forgetChannel(id)
     expect(await reload()).toEqual({ channels: [], dues: [] })
     expect(readdirSync(join(dir, 'channels'))).toEqual([])
@@ -75,7 +76,7 @@ describe('the state folder', () => {
     const id = newChannel()
     await store.saveChannel(saved(id))
     await store.saveReceipts(id, [receipt(id, 1)], 0)
-    await store.saveDue(due('x'))
+    await store.saveDue(due(12))
     for (const folder of ['channels', 'dues']) {
       expect(statSync(join(dir, folder)).mode & 0o777).toBe(0o700)
       for (const f of readdirSync(join(dir, folder))) expect(statSync(join(dir, folder, f)).mode & 0o777).toBe(0o600)
@@ -124,10 +125,10 @@ describe('the state folder', () => {
 
   it('does not write what a job was about', async () => {
     const id = newChannel()
-    const host = { id: 0, owner: 'G', hostKey: 'G', pricePerSec: '5', hardware: 'cpu', verified: true }
-    await store.saveChannel(saved(id, { job: { jobId: 'j', jobHash: 'ab'.repeat(32), host, hostUrl: 'http://h', cumulativeAtStart: '0', paidSeconds: 1, createdAt: 1, startedAt: 1 } }))
+    const host = { id: 0, owner: 'G', hostKey: 'G', hardware: 'cpu' }
+    await store.saveChannel(saved(id, { job: { jobId: 'j', jobHash: 'ab'.repeat(32), auction: 3, host, hostUrl: 'http://h', price: '5', maxSeconds: 60, cumulativeAtStart: '0', paidSeconds: 1, startedAt: 1 } }))
     const text = readFileSync(channelFile(`${id}.json`), 'utf8')
     expect(text).toContain('jobHash')
-    expect(text).not.toMatch(/"spec"|"output"/)
+    expect(text).not.toMatch(/"spec"|"salt"|"output"/)
   })
 })

@@ -27,6 +27,7 @@ import { hostHttp } from '../../host/src/http.ts'
 import { relayHttp } from './http.ts'
 import { Relay, TxQueue } from './relay.ts'
 import {
+  AUCTIONS,
   CHANNEL_WASM,
   fakeChain,
   fakeRelay,
@@ -36,11 +37,15 @@ import {
   listen,
   makeRelay,
   newChannel,
+  NO_BIDDER,
   PRICE,
   RELAY,
   relayKey,
+  SALT,
+  scriptedMarket,
   sleep,
   SPEC,
+  startJob,
   voucher,
   type HostScript,
 } from './testkit.ts'
@@ -57,14 +62,14 @@ describe('finding 1: a payer cannot take back what the relay already paid out', 
   it('refuses a channel whose refund wait is too short to react to a close', async () => {
     const { relay, open } = await makeRelay({ current: honestHost(new Map()) })
     const { id, key } = open({ refundWaitingPeriod: 0 })
-    await expect(relay.createJob(id, key.publicKey(), SPEC)).rejects.toMatchObject({ status: 400, message: /refund wait/ })
+    await expect(startJob(relay, id, key.publicKey())).rejects.toMatchObject({ status: 400, message: /refund wait/ })
   })
 
   it('settles at once and takes no more vouchers when the payer starts a close mid-job', async () => {
     const paid = new Map<string, number>()
     const { relay, open, calls } = await makeRelay({ current: honestHost(paid) }, { channelCheckMs: 0 })
     const { id, key, cfg } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     await relay.pay(job.jobId, key.publicKey(), 2n * PRICE, voucher(key, id, 2n * PRICE))
 
@@ -76,13 +81,13 @@ describe('finding 1: a payer cannot take back what the relay already paid out', 
     expect(calls).toContain(`settle ${id} ${3n * PRICE}`)
     expect(relay.channelView(id)).toMatchObject({ closing: true, withdrawn: 3n * PRICE, cumulative: 3n * PRICE })
     await expect(relay.pay(job.jobId, key.publicKey(), 4n * PRICE, voucher(key, id, 4n * PRICE))).rejects.toMatchObject({ status: 409 })
-    await expect(relay.createJob(id, key.publicKey(), SPEC)).rejects.toMatchObject({ status: 400, message: /closing/ })
+    await expect(startJob(relay, id, key.publicKey())).rejects.toMatchObject({ status: 400, message: /closing/ })
   })
 
   it('the watcher settles a channel whose payer starts a close between jobs', async () => {
     const { relay, open, calls } = await makeRelay({ current: honestHost(new Map(), { output: { n: 1000, primes: 168 } }) })
     const { id, key, cfg } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     const st = await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     expect(st.state).toBe('done')
 
@@ -97,7 +102,7 @@ describe('finding 1: a payer cannot take back what the relay already paid out', 
     const paid = new Map<string, number>()
     const { relay, open, chain } = await makeRelay({ current: honestHost(paid) }, { channelCheckMs: 0, channelMaxStaleMs: 150 })
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     const read = chain.readChannel
     chain.readChannel = async () => {
@@ -114,7 +119,7 @@ describe('finding 1: a payer cannot take back what the relay already paid out', 
     const paid = new Map<string, number>()
     const { relay, open } = await makeRelay({ current: honestHost(paid) }, { channelCheckMs: 0 })
     const { id, key, cfg } = open({ deposited: PRICE })
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     await expect(relay.pay(job.jobId, key.publicKey(), 2n * PRICE, voucher(key, id, 2n * PRICE))).rejects.toMatchObject({ status: 402 })
     cfg.deposited = 10n * PRICE
@@ -131,7 +136,7 @@ describe('finding 2: a voucher only counts once the host takes the second', () =
     const script = { current: ((m, p) => (m === 'POST' && p === '/jobs' ? { status: 500, json: { error: 'down' } } : { json: {} })) as HostScript }
     const { relay, open, calls } = await makeRelay(script)
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await expect(relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))).rejects.toMatchObject({ status: 502 })
     expect(relay.channelView(id)?.cumulative).toBe(0n)
     const failed = await relay.poll(job.jobId, key.publicKey())
@@ -140,7 +145,7 @@ describe('finding 2: a voucher only counts once the host takes the second', () =
 
     // The agent's next job starts again from the same cumulative.
     script.current = honestHost(paid, { output: { n: 1000, primes: 168 } })
-    const next = await relay.createJob(id, key.publicKey(), SPEC)
+    const next = await startJob(relay, id, key.publicKey())
     expect(next.cumulative).toBe('0')
     const done = await relay.pay(next.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     expect(done.state).toBe('done')
@@ -154,7 +159,7 @@ describe('finding 2: a voucher only counts once the host takes the second', () =
     const script = { current: honestHost(paid) }
     const { relay, open } = await makeRelay(script)
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     // The host stopped the job before the second voucher arrived and keeps paidSeconds at 1.
     script.current = () => ({ json: { jobId: job.jobId, state: 'stopped', paidSeconds: 1, error: 'payment stopped' } })
@@ -167,7 +172,7 @@ describe('finding 2: a voucher only counts once the host takes the second', () =
 
   it('the host does not extend a job that has already ended', () => {
     const host = new Host({ key: hostKey, graceMs: 0, now: () => 0 })
-    const job = host.start('j1', { kind: 'hash', input: 'x', rounds: 2_000_000_000 }, 1)
+    const job = host.start('j1', { kind: 'hash', input: 'x', rounds: 2_000_000_000 }, 'aa', 1)
     job.state = 'stopped'
     expect(host.pay('j1', 2).paidSeconds).toBe(1)
     host.close()
@@ -182,7 +187,7 @@ describe('finding 3: a dead host cannot lock a channel', () => {
     const script = { current: honestHost(paid) }
     const { relay, open, calls } = await makeRelay(script, { hostTimeoutMs: 100, hostDeadAfterMs: 100 })
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
 
     script.current = () => ({ hang: true }) // host accepts connections but never answers
@@ -198,7 +203,7 @@ describe('finding 3: a dead host cannot lock a channel', () => {
 
     // The channel is free again: a new job and a close both go through.
     script.current = honestHost(paid)
-    await expect(relay.createJob(id, key.publicKey(), SPEC)).resolves.toMatchObject({ state: 'pending' })
+    await expect(startJob(relay, id, key.publicKey())).resolves.toMatchObject({ state: 'pending' })
     // The failed job was not charged, so the relay holds no voucher and the agent sends one for 0.
     await expect(relay.close(id, key.publicKey(), { voucher: { amount: 0n, sig: voucher(key, id, 0n) } })).resolves.toMatchObject({ count: 0 })
   }, 10_000)
@@ -216,23 +221,23 @@ describe('finding 7: a host whose result does not check out is not paid', () => 
     }
     const { relay, open, calls } = await makeRelay(script)
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     const st = await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     expect(st.state).toBe('failed')
     expect(st.output).toBeUndefined()
     expect(st.receipt?.receipt.outcome).toBe('failed')
     await sleep(20)
-    expect(calls.filter((c) => c.startsWith('pay') || c.startsWith('record'))).toEqual([])
+    expect(calls.filter((c) => c.startsWith('pay'))).toEqual([])
   })
 
   it('a good result is paid as before', async () => {
     const { relay, open, calls } = await makeRelay({ current: honestHost(new Map(), { output: { n: 1000, primes: 168 } }) })
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     const st = await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     expect(st.receipt?.receipt.outcome).toBe('done')
     await sleep(20)
-    expect(calls).toEqual([`record 0 1 ${PRICE}`, `pay ${PRICE}`])
+    expect(calls).toEqual([`pay ${PRICE}`])
   })
 })
 
@@ -320,7 +325,7 @@ describe('finding 5: request bodies are capped', () => {
 
   it('the host refuses requests not from the relay before reading the body, and caps the relay too', async () => {
     const host = new Host({ key: hostKey })
-    const url = await listen(hostHttp(host, relayKey.publicKey()))
+    const url = await listen(hostHttp(host, RELAY, NO_BIDDER))
     expect(await postStream(`${url}/jobs`, {}, 4 * 1024 * 1024)).toBe(401)
     expect(await postStream(`${url}/jobs`, { [AUTH_HEADER]: signRequest(Keypair.random(), hostKey.publicKey(), 'POST', '/jobs', '') }, 4 * 1024 * 1024)).toBe(401)
     expect(await postStream(`${url}/jobs`, { [AUTH_HEADER]: signRequest(relayKey, hostKey.publicKey(), 'POST', '/jobs', '') }, 4 * 1024 * 1024)).toBe(413)
@@ -364,14 +369,17 @@ describe('finding 9: a signed request is accepted once', () => {
 
 // ── 4 and 11. The SDK does not trust the relay blindly ────────────────────────
 
+/** The market contract that the scripted relays below sell their jobs on. */
+const chain = scriptedMarket()
+
 describe('finding 4: sync() does not adopt an unbacked cumulative', () => {
   const deposit = xlmToStroops('1')
 
   it('refuses an unsigned cumulative it cannot check on chain', async () => {
     const channel = newChannel()
-    const url = await fakeRelay(() => ({ cumulative: (deposit - PRICE).toString(), sig: null }))
+    const url = await fakeRelay(() => ({ cumulative: (deposit - PRICE).toString(), sig: null }), { summary: false })
     const unreachable = { getLedgerEntries: async () => Promise.reject(new Error('rpc down')) } as unknown as rpc.Server
-    const client = new MarketClient({ relayUrl: url, channel, key: Keypair.random(), relayKey: RELAY, server: unreachable })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key: Keypair.random(), relayKey: RELAY, server: unreachable })
     await expect(client.sync()).rejects.toThrow()
     expect(client.spent).toBe(0n)
   })
@@ -379,8 +387,8 @@ describe('finding 4: sync() does not adopt an unbacked cumulative', () => {
   it('refuses an unsigned cumulative that differs from the on-chain withdrawn amount', async () => {
     const channel = newChannel()
     const key = Keypair.random()
-    const url = await fakeRelay(() => ({ cumulative: (deposit - PRICE).toString(), sig: null }))
-    const client = new MarketClient({ relayUrl: url, channel, key, relayKey: RELAY, server: fakeRpc(channel, key, 0n) })
+    const url = await fakeRelay(() => ({ cumulative: (deposit - PRICE).toString(), sig: null }), { summary: false })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key, relayKey: RELAY, server: fakeRpc(channel, key, 0n) })
     await expect(client.sync()).rejects.toThrow(/not backed/)
     expect(client.spent).toBe(0n)
   })
@@ -388,8 +396,8 @@ describe('finding 4: sync() does not adopt an unbacked cumulative', () => {
   it('adopts an unsigned cumulative that matches what the channel has paid out on chain', async () => {
     const channel = newChannel()
     const key = Keypair.random()
-    const url = await fakeRelay((_m, p) => (p.endsWith('/receipts') ? [] : { cumulative: (5n * PRICE).toString(), sig: null }))
-    const client = new MarketClient({ relayUrl: url, channel, key, relayKey: RELAY, server: fakeRpc(channel, key, 5n * PRICE) })
+    const url = await fakeRelay((_m, p) => (p.endsWith('/receipts') ? [] : { cumulative: (5n * PRICE).toString(), sig: null }), { summary: false })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key, relayKey: RELAY, server: fakeRpc(channel, key, 5n * PRICE) })
     await client.sync()
     expect(client.spent).toBe(5n * PRICE)
   })
@@ -402,7 +410,7 @@ describe('finding 11: the SDK checks that the receipt describes the job it ran',
   async function relayWithReceipt(channel: string, tamper: (r: Record<string, unknown>) => Record<string, unknown>) {
     const jobId = 'job-1'
     return fakeRelay((method, path) => {
-      const base = { jobId, hostId: 0, pricePerSec: PRICE.toString(), payDueInMs: 0 }
+      const base = { jobId, auction: 0, hostId: 0, pricePerSec: PRICE.toString(), payDueInMs: 0 }
       if (method === 'POST' && path === '/jobs') return { ...base, state: 'pending', paidSeconds: 0, cumulative: '0' }
       const receipt = signReceipt(
         relayKey,
@@ -410,6 +418,7 @@ describe('finding 11: the SDK checks that the receipt describes the job it ran',
           v: 1,
           channel,
           job: jobId,
+          auction: 0,
           hostId: 0,
           seconds: 1,
           pricePerSec: PRICE.toString(),
@@ -417,26 +426,27 @@ describe('finding 11: the SDK checks that the receipt describes the job it ran',
           cumulative: PRICE.toString(),
           startedAt: 1,
           endedAt: 2,
-          jobHash: jobHash(SPEC),
+          jobHash: chain.job(),
           resultHash: resultHash(output),
           outcome: 'done',
         }) as never,
       )
       return { ...base, state: 'done', paidSeconds: 1, cumulative: PRICE.toString(), output, resultHash: resultHash(output), receipt }
-    })
+    }, { chain })
   }
 
   const cases: [string, (r: Record<string, unknown>) => Record<string, unknown>][] = [
     ['another job id', (r) => ({ ...r, job: 'job-2' })],
-    ['another job spec', (r) => ({ ...r, jobHash: jobHash({ kind: 'primes', n: 5 }) })],
+    ['another job spec', (r) => ({ ...r, jobHash: jobHash({ kind: 'primes', n: 5 }, SALT) })],
     ['another output', (r) => ({ ...r, resultHash: resultHash({ n: 1000, primes: 1 }) })],
+    ['another auction', (r) => ({ ...r, auction: 1 })],
     ['another host', (r) => ({ ...r, hostId: 7 })],
     ['another outcome', (r) => ({ ...r, outcome: 'failed' })],
   ]
   for (const [name, tamper] of cases) {
     it(`refuses a receipt for ${name}`, async () => {
       const channel = newChannel()
-      const client = new MarketClient({ relayUrl: await relayWithReceipt(channel, tamper), channel, key: Keypair.random(), relayKey: RELAY })
+      const client = new MarketClient({ relayUrl: await relayWithReceipt(channel, tamper), market: chain, maxPricePerSec: PRICE, channel, key: Keypair.random(), relayKey: RELAY })
       await expect(client.rentCompute(SPEC, { maxSpend: '0.01' })).rejects.toThrow(/does not describe/)
       expect(client.receipts).toHaveLength(0)
     })
@@ -444,7 +454,7 @@ describe('finding 11: the SDK checks that the receipt describes the job it ran',
 
   it('accepts the matching receipt', async () => {
     const channel = newChannel()
-    const client = new MarketClient({ relayUrl: await relayWithReceipt(channel, (r) => r), channel, key: Keypair.random(), relayKey: RELAY })
+    const client = new MarketClient({ relayUrl: await relayWithReceipt(channel, (r) => r), market: chain, maxPricePerSec: PRICE, channel, key: Keypair.random(), relayKey: RELAY })
     const r = await client.rentCompute(SPEC, { maxSpend: '0.01' })
     expect(r.output).toEqual(output)
     expect(client.receipts).toHaveLength(1)
@@ -519,7 +529,7 @@ describe('review 2, finding 2: a dropped upload cannot crash the host or the rel
     process.on('unhandledRejection', onRejection)
     try {
       const host = new Host({ key: hostKey })
-      const hostUrl = await listen(hostHttp(host, RELAY))
+      const hostUrl = await listen(hostHttp(host, RELAY, NO_BIDDER))
       await abortMidBody(hostUrl, forgedHeader(RELAY, hostKey.publicKey()))
       expect((await fetch(`${hostUrl}/info`)).status).toBe(200)
       host.close()
@@ -542,7 +552,7 @@ describe('review 2, finding 3: a host that keeps saying "running" cannot hold a 
     const script = { current: honestHost(paid) } // answers "running" for ever
     const { relay, open, calls } = await makeRelay(script, { hostDeadAfterMs: 100 })
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     expect((await relay.poll(job.jobId, key.publicKey())).state).toBe('running')
 
@@ -554,7 +564,7 @@ describe('review 2, finding 3: a host that keeps saying "running" cannot hold a 
     expect(st.receipt?.receipt.outcome).toBe('failed')
     await sleep(20)
     expect(calls.some((c) => c.startsWith('pay'))).toBe(false)
-    await expect(relay.createJob(id, key.publicKey(), SPEC)).resolves.toMatchObject({ state: 'pending' })
+    await expect(startJob(relay, id, key.publicKey())).resolves.toMatchObject({ state: 'pending' })
   }, 10_000)
 })
 
@@ -571,7 +581,7 @@ describe('review 2, finding 4: a stalled RPC cannot hold up payments or hide a c
     const paid = new Map<string, number>()
     const { relay, open, chain } = await makeRelay({ current: honestHost(paid) }, { channelCheckMs: 0, chainTimeoutMs: 5_000 })
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     const read = chain.readChannel
     chain.readChannel = () => new Promise(() => undefined) // hangs
     const t0 = Date.now()
@@ -589,7 +599,7 @@ describe('review 2, finding 4: a stalled RPC cannot hold up payments or hide a c
     const slow = open()
     const closing = open()
     for (const c of [slow, closing]) {
-      const job = await relay.createJob(c.id, c.key.publicKey(), SPEC)
+      const job = await startJob(relay, c.id, c.key.publicKey())
       await relay.pay(job.jobId, c.key.publicKey(), PRICE, voucher(c.key, c.id, PRICE))
     }
     closing.cfg.closeEffectiveAtLedger = 5000
@@ -627,9 +637,9 @@ describe('review 2, finding 6: only contracts running the channel code are accep
   it('refuses a look-alike contract and a non-wasm contract', async () => {
     const { relay, open } = await makeRelay({ current: honestHost(new Map()) })
     const fake = open({ wasmHash: 'ee'.repeat(32) })
-    await expect(relay.createJob(fake.id, fake.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 400, message: /not a payment channel this market uses/ })
+    await expect(startJob(relay, fake.id, fake.key.publicKey())).rejects.toMatchObject({ status: 400, message: /not a payment channel this market uses/ })
     const sac = open({ wasmHash: undefined })
-    await expect(relay.createJob(sac.id, sac.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 400, message: /not a payment channel this market uses/ })
+    await expect(startJob(relay, sac.id, sac.key.publicKey())).rejects.toMatchObject({ status: 400, message: /not a payment channel this market uses/ })
     expect(relay.channelView(fake.id)).toBeUndefined()
   })
 
@@ -642,7 +652,7 @@ describe('review 2, finding 6: only contracts running the channel code are accep
 
   it('the relay will not start without the channel wasm hash', () => {
     const fc = fakeChain()
-    expect(() => new Relay({ key: relayKey, chain: fc.chain, token: XLM_SAC_TESTNET, passphrase: TESTNET.passphrase, channelWasmHash: '' })).toThrow()
+    expect(() => new Relay({ key: relayKey, chain: fc.chain, auctions: AUCTIONS, token: XLM_SAC_TESTNET, passphrase: TESTNET.passphrase, channelWasmHash: '' })).toThrow()
   })
 })
 
@@ -652,7 +662,7 @@ describe('review 2, finding 7: the SDK never signs past max_spend, whatever the 
     const vouchers: bigint[] = []
     let polls = 0
     const url = await fakeRelay((method, path, body) => {
-      const base = { jobId: 'job-1', hostId: 0, pricePerSec: PRICE.toString(), paidSeconds: 0, payDueInMs: 0 }
+      const base = { jobId: 'job-1', auction: 0, hostId: 0, pricePerSec: PRICE.toString(), paidSeconds: 0, payDueInMs: 0 }
       if (method === 'POST' && path === '/jobs') return { ...base, state: 'pending', cumulative: '0' }
       if (method === 'POST') {
         vouchers.push(BigInt(String(body.amount)))
@@ -660,9 +670,9 @@ describe('review 2, finding 7: the SDK never signs past max_spend, whatever the 
       }
       polls++
       return polls > 5 ? { ...base, state: 'failed', cumulative: String(vouchers.at(-1) ?? 0n) } : { ...base, state: 'running', cumulative: '0' }
-    })
+    }, { chain })
     // A long pay-ahead lets the client's own clock allow every second at once, so only the budget stops it.
-    const client = new MarketClient({ relayUrl: url, channel, key: Keypair.random(), relayKey: RELAY, pollMs: 10, payAheadMs: 10_000 })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key: Keypair.random(), relayKey: RELAY, pollMs: 10, payAheadMs: 10_000 })
     await expect(client.rentCompute(SPEC, { maxSpend: '0.03' })).rejects.toThrow()
     expect(vouchers).toEqual([PRICE, 2n * PRICE, 3n * PRICE])
     expect(client.spent).toBe(3n * PRICE)
@@ -673,16 +683,16 @@ describe('review 2, finding 8: requests that are refused leave nothing behind an
   it('refused requests take no lock and keep no state; a bad channel id never reaches the chain', async () => {
     const { relay, open, reads } = await makeRelay({ current: honestHost(new Map()) })
     for (let i = 0; i < 5; i++) {
-      await expect(relay.createJob(newChannel(), Keypair.random().publicKey(), SPEC)).rejects.toBeTruthy()
+      await expect(startJob(relay, newChannel(), Keypair.random().publicKey())).rejects.toBeTruthy()
       await expect(relay.close(newChannel(), Keypair.random().publicKey())).rejects.toBeTruthy()
     }
     expect(relay.lockCount).toBe(0)
     const before = reads()
-    await expect(relay.createJob('not-a-channel', Keypair.random().publicKey(), SPEC)).rejects.toMatchObject({ status: 400 })
+    await expect(startJob(relay, 'not-a-channel', Keypair.random().publicKey())).rejects.toMatchObject({ status: 400 })
     expect(reads()).toBe(before)
     // A normal job leaves no lock behind either.
     const { id, key } = open()
-    await relay.createJob(id, key.publicKey(), SPEC)
+    await startJob(relay, id, key.publicKey())
     await sleep(0)
     expect(relay.lockCount).toBe(0)
   })
@@ -716,7 +726,7 @@ describe('review 2, finding 8: requests that are refused leave nothing behind an
 describe('review 2, finding 9: a signed request only works for the party it was signed for', () => {
   it('a host refuses a relay request that was signed for another host', async () => {
     const hostB = new Host({ key: Keypair.random() })
-    const url = await listen(hostHttp(hostB, RELAY))
+    const url = await listen(hostHttp(hostB, RELAY, NO_BIDDER))
     const body = JSON.stringify({ jobId: 'j-forwarded', spec: SPEC, paidSeconds: 1 })
     const forHostA = signRequest(relayKey, hostKey.publicKey(), 'POST', '/jobs', body)
     const res = await fetch(`${url}/jobs`, { method: 'POST', headers: { [AUTH_HEADER]: forHostA }, body })
@@ -740,15 +750,15 @@ describe('review 2, finding 10: the SDK checks the relay key against the channel
     const channel = newChannel()
     const key = Keypair.random()
     const impostor = Keypair.random().publicKey()
-    const url = await fakeRelay(() => ({}), impostor)
-    const client = new MarketClient({ relayUrl: url, channel, key, server: fakeRpc(channel, key, 0n) })
+    const url = await fakeRelay(() => ({}), { infoKey: impostor })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key, server: fakeRpc(channel, key, 0n) })
     await expect(client.rentCompute(SPEC, { maxSpend: '0.01' })).rejects.toThrow(/this channel pays/)
   })
 
   it('refuses a relay whose /info key is not the pinned key', async () => {
     const channel = newChannel()
-    const url = await fakeRelay(() => ({}), Keypair.random().publicKey())
-    const client = new MarketClient({ relayUrl: url, channel, key: Keypair.random(), relayKey: RELAY })
+    const url = await fakeRelay(() => ({}), { infoKey: Keypair.random().publicKey() })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key: Keypair.random(), relayKey: RELAY })
     await expect(client.sync()).rejects.toThrow(/this channel pays/)
   })
 
@@ -756,7 +766,7 @@ describe('review 2, finding 10: the SDK checks the relay key against the channel
     const channel = newChannel()
     const key = Keypair.random()
     const url = await fakeRelay(() => ({}))
-    const client = new MarketClient({ relayUrl: url, channel, key, server: fakeRpc(channel, key, 0n) })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key, server: fakeRpc(channel, key, 0n) })
     await expect(client.relayPublicKey()).resolves.toBe(RELAY)
   })
 })
@@ -766,12 +776,12 @@ describe('review 3, finding 1: unpaid jobs cannot fill every relay slot', () => 
     const { relay, open } = await makeRelay({ current: honestHost(new Map()) }, { maxActiveJobs: 1, pendingTimeoutMs: 50 })
     const a = open()
     const b = open()
-    const ja = await relay.createJob(a.id, a.key.publicKey(), SPEC) // never paid
-    const jb = await relay.createJob(b.id, b.key.publicKey(), SPEC)
+    const ja = await startJob(relay, a.id, a.key.publicKey()) // never paid
+    const jb = await startJob(relay, b.id, b.key.publicKey())
     await expect(relay.pay(jb.jobId, b.key.publicKey(), PRICE, voucher(b.key, b.id, PRICE))).resolves.toMatchObject({ state: 'running' })
     // Now the slot is taken, for a job that is new and for one that wants to start.
     const c = open()
-    await expect(relay.createJob(c.id, c.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 503 })
+    await expect(startJob(relay, c.id, c.key.publicKey())).rejects.toMatchObject({ status: 503 })
     await expect(relay.pay(ja.jobId, a.key.publicKey(), PRICE, voucher(a.key, a.id, PRICE))).rejects.toMatchObject({ status: 503 })
     await sleep(80)
     await relay.sweep()
@@ -784,14 +794,14 @@ describe('review 3, finding 1: unpaid jobs cannot fill every relay slot', () => 
 describe('review 3, finding 2: a failed host payout is retried', () => {
   it('keeps the payout and pays it on the next sweep', async () => {
     const { relay, open, chain, calls } = await makeRelay({ current: honestHost(new Map(), { output: { n: 1000, primes: 168 } }) })
-    const realPay = chain.payHost
+    const realPay = chain.complete
     let fails = 1
-    chain.payHost = async (...args) => {
+    chain.complete = async (...args) => {
       if (fails-- > 0) throw new Error('rpc down')
       return realPay(...args)
     }
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     await sleep(20)
     expect(calls.filter((c) => c.startsWith('pay'))).toEqual([])
@@ -808,13 +818,13 @@ describe('review 3, finding 3: the SDK keeps a job when the relay takes no more 
     const seen: string[] = []
     const url = await fakeRelay((method, path, body) => {
       seen.push(method)
-      const base = { jobId: 'job-1', hostId: 0, pricePerSec: PRICE.toString(), paidSeconds: 1, payDueInMs: 0 }
+      const base = { jobId: 'job-1', auction: 0, hostId: 0, pricePerSec: PRICE.toString(), paidSeconds: 1, payDueInMs: 0 }
       if (method === 'POST' && path === '/jobs') return { ...base, paidSeconds: 0, state: 'pending', cumulative: '0' }
       if (method === 'POST' && body.amount === PRICE.toString()) return { ...base, state: 'running', cumulative: PRICE.toString() }
       if (method === 'POST') return { __status: 402, error: 'this relay runs a job for at most 1 seconds' }
       return { ...base, state: 'done', cumulative: PRICE.toString() }
-    })
-    const client = new MarketClient({ relayUrl: url, channel, key: Keypair.random(), relayKey: RELAY, pollMs: 10 })
+    }, { chain })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel, key: Keypair.random(), relayKey: RELAY, pollMs: 10 })
     await expect(client.rentCompute(SPEC, { maxSpend: '0.05' })).rejects.toThrow(/without a receipt/)
     expect(seen.at(-1)).toBe('GET') // it went on to read the job after the 402
     expect(client.spent).toBe(PRICE)
@@ -825,28 +835,40 @@ describe('security review, finding 3: the SDK keeps its own price limit and cloc
   const relayThatBills = (price: bigint, vouchers: bigint[], endAfterMs: number) => {
     const t0 = Date.now()
     return fakeRelay((method, path, body) => {
-      const base = { jobId: 'job-1', hostId: 0, pricePerSec: price.toString(), paidSeconds: 0, payDueInMs: 0 }
+      const base = { jobId: 'job-1', auction: 0, hostId: 0, pricePerSec: price.toString(), paidSeconds: 0, payDueInMs: 0 }
       if (method === 'POST' && path === '/jobs') return { ...base, state: 'pending', cumulative: '0' }
       if (method === 'POST') {
         vouchers.push(BigInt(String(body.amount)))
         return { ...base, state: 'running', cumulative: String(body.amount) }
       }
       return Date.now() - t0 > endAfterMs ? { ...base, state: 'failed', cumulative: String(vouchers.at(-1) ?? 0n) } : { ...base, state: 'running', cumulative: String(vouchers.at(-1) ?? 0n) }
-    })
+    }, { chain })
   }
 
-  it('refuses a price above its limit before signing anything', async () => {
+  it('refuses a price above its limit before signing anything, even if it is on chain', async () => {
     const vouchers: bigint[] = []
     const url = await relayThatBills(PRICE * 10n, vouchers, 100)
-    const client = new MarketClient({ relayUrl: url, channel: newChannel(), key: Keypair.random(), relayKey: RELAY, pollMs: 10, maxPricePerSec: PRICE })
+    chain.price = PRICE * 10n
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel: newChannel(), key: Keypair.random(), relayKey: RELAY, pollMs: 10 })
     await expect(client.rentCompute(SPEC, { maxSpend: '1' })).rejects.toThrow(/more than/)
+    chain.price = PRICE
+    expect(vouchers).toEqual([])
+  })
+
+  it('refuses a price, a host or a job that is not the one on chain, before signing anything', async () => {
+    const vouchers: bigint[] = []
+    const url = await relayThatBills(PRICE / 2n, vouchers, 100)
+    const market = { ...chain, auction: async () => ({ ...(await chain.auction()), job: 'ab'.repeat(32) }) }
+    const client = (on: typeof market) => new MarketClient({ relayUrl: url, market: on, maxPricePerSec: PRICE, channel: newChannel(), key: Keypair.random(), relayKey: RELAY, pollMs: 10 })
+    await expect(client(chain).rentCompute(SPEC, { maxSpend: '1' })).rejects.toThrow(/but on chain auction 0 went to 0 at 100000/)
+    await expect(client(market).rentCompute(SPEC, { maxSpend: '1' })).rejects.toThrow(/was not for this job/)
     expect(vouchers).toEqual([])
   })
 
   it('does not pay faster than real time when the relay says a second is always due', async () => {
     const vouchers: bigint[] = []
     const url = await relayThatBills(PRICE, vouchers, 600)
-    const client = new MarketClient({ relayUrl: url, channel: newChannel(), key: Keypair.random(), relayKey: RELAY, pollMs: 10 })
+    const client = new MarketClient({ relayUrl: url, market: chain, maxPricePerSec: PRICE, channel: newChannel(), key: Keypair.random(), relayKey: RELAY, pollMs: 10 })
     await expect(client.rentCompute(SPEC, { maxSpend: '1' })).rejects.toThrow()
     // In 0.6 seconds the client signs the first second and at most the next one it pays ahead for.
     expect(vouchers.length).toBeLessThanOrEqual(2)
@@ -860,10 +882,10 @@ describe('security review, finding 6: one running job per visitor', () => {
     const a = open()
     const b = open()
     const c = open()
-    const ja = await relay.createJob(a.id, a.key.publicKey(), SPEC, '203.0.113.7')
+    const ja = await startJob(relay, a.id, a.key.publicKey(), {}, '203.0.113.7')
     await relay.pay(ja.jobId, a.key.publicKey(), PRICE, voucher(a.key, a.id, PRICE))
-    await expect(relay.createJob(b.id, b.key.publicKey(), SPEC, '203.0.113.7')).rejects.toMatchObject({ status: 429 })
-    await expect(relay.createJob(c.id, c.key.publicKey(), SPEC, '198.51.100.2')).resolves.toMatchObject({ state: 'pending' })
+    await expect(startJob(relay, b.id, b.key.publicKey(), {}, '203.0.113.7')).rejects.toMatchObject({ status: 429 })
+    await expect(startJob(relay, c.id, c.key.publicKey(), {}, '198.51.100.2')).resolves.toMatchObject({ state: 'pending' })
   })
 })
 
@@ -873,7 +895,7 @@ describe('security review, finding 2: a host that says "stopped" early is not pa
     const script = { current: honestHost(paid) }
     const { relay, open, calls } = await makeRelay(script)
     const { id, key } = open()
-    const job = await relay.createJob(id, key.publicKey(), SPEC)
+    const job = await startJob(relay, id, key.publicKey())
     await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))
     await relay.pay(job.jobId, key.publicKey(), 2n * PRICE, voucher(key, id, 2n * PRICE))
     // Two seconds are paid; the host claims it stopped right away.

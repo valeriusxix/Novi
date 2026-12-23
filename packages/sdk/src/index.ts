@@ -378,7 +378,7 @@ export class MarketClient {
     const deadline = Date.now() + AUCTION_MS
     while (st.state === 'bidding') {
       if (Date.now() > deadline) throw new Error('the auction did not end in time')
-      await sleep(Math.max(this.pollMs, 500))
+      await sleep(5 * this.pollMs)
       st = await this.call<JobStatus>('GET', `/jobs/${st.jobId}`)
       onStatus(st)
     }

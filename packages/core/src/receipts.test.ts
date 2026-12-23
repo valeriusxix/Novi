@@ -22,10 +22,10 @@ const relay = Keypair.random()
 function receipt(i: number, seconds: number, price: bigint, prevCum: bigint): Receipt {
   const amount = BigInt(seconds) * price
   return {
-    v: 1, channel, job: `job-${i}`, hostId: 0, seconds,
+    v: 1, channel, job: `job-${i}`, auction: i, hostId: 0, seconds,
     pricePerSec: price.toString(), amount: amount.toString(), cumulative: (prevCum + amount).toString(),
     startedAt: 1_766_000_000 + i * 100, endedAt: 1_766_000_000 + i * 100 + seconds,
-    jobHash: 'aa'.repeat(32), resultHash: 'bb'.repeat(32),
+    jobHash: 'aa'.repeat(32), resultHash: 'bb'.repeat(32), outcome: 'done',
   }
 }
 

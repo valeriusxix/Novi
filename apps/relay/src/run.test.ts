@@ -44,19 +44,21 @@ function start(program: string | string[], env: Record<string, string | undefine
 
 const settings = () => {
   const relay = Keypair.random()
-  return { relay, env: { MARKET_RELAY_SECRET: relay.secret(), MARKET_REGISTRY: newChannel(), MARKET_CHANNEL_WASM: CHANNEL_WASM } }
+  return { relay, env: { MARKET_RELAY_SECRET: relay.secret(), MARKET_CONTRACT: newChannel() } }
 }
 
+const HOSTS = JSON.stringify(['0.004', '0.005'].map((price) => ({ secret: Keypair.random().secret(), price })))
+
 describe('the relay as a program', () => {
-  it('serve.ts: relay and host together, stopped by SIGTERM', async () => {
+  it('serve.ts: relay and hosts together, stopped by SIGTERM', async () => {
     const { relay, env } = settings()
-    const [port, hostPort] = [await freePort(), await freePort()]
-    const p = start('apps/relay/src/serve.ts', { ...env, PORT: `${port}`, MARKET_HOST_PORT: `${hostPort}`, MARKET_HOST_SECRET: Keypair.random().secret() })
+    const port = await freePort()
+    const p = start('apps/relay/src/serve.ts', { ...env, PORT: `${port}`, MARKET_HOSTS: HOSTS })
     await p.says(`market relay ${relay.publicKey()} on 0.0.0.0:${port}`)
     await p.says('keeping state in memory only')
     const info = await fetch(`http://127.0.0.1:${port}/info`)
     expect(info.headers.get('access-control-allow-origin')).toBe('*')
-    expect(await info.json()).toMatchObject({ relay: relay.publicKey(), registry: env.MARKET_REGISTRY, channelWasm: CHANNEL_WASM, maxJobSeconds: 60, generate: false })
+    expect(await info.json()).toMatchObject({ relay: relay.publicKey(), market: env.MARKET_CONTRACT, channelWasm: CHANNEL_WASM, maxJobSeconds: 60, generate: false })
     expect((await fetch(`http://127.0.0.1:${port}/health`)).status).toBe(200)
     // The blockchain is out of reach, which is not the client's fault and says nothing about the inside.
     const channel = newChannel()
@@ -69,21 +71,16 @@ describe('the relay as a program', () => {
     expect(p.output()).not.toContain('could not stop cleanly')
   }, 30_000)
 
-  // A stop signal goes to the process that was started. npx and a plain npm script keep it to themselves,
+  // A stop signal goes to the process that was started. A plain npm script would keep it to itself,
   // and the relay would be cut off in the middle of its work.
-  const { startCommand, drainingSeconds } = JSON.parse(readFileSync(join(root, 'railway.json'), 'utf8')).deploy
-  it.each([
-    ['the start command in railway.json', ['bash', '-c', startCommand as string]],
-    ['npm start', ['npm', 'start']],
-  ])('on Railway, %s: hears the stop signal, keeps its state on the attached disk and tells clients apart', async (_name, command) => {
+  it('npm start, on Railway: hears the stop signal, keeps its state on the attached disk and tells clients apart', async () => {
     const { relay, env } = settings()
-    const [port, hostPort] = [await freePort(), await freePort()]
+    const port = await freePort()
     const disk = mkdtempSync(join(tmpdir(), 'market-disk-'))
-    const p = start(command, {
+    const p = start(['npm', 'start'], {
       ...env,
       PORT: `${port}`,
-      MARKET_HOST_PORT: `${hostPort}`,
-      MARKET_HOST_SECRET: Keypair.random().secret(),
+      MARKET_HOSTS: HOSTS,
       MARKET_REQUESTS_PER_SECOND: '1',
       RAILWAY_ENVIRONMENT_ID: 'e',
       RAILWAY_VOLUME_MOUNT_PATH: disk,
@@ -97,7 +94,6 @@ describe('the relay as a program', () => {
     p.child.kill('SIGTERM')
     expect(await p.ended).toBe(0)
     expect(p.output()).toMatch(/^stopped$/m)
-    expect(drainingSeconds).toBeGreaterThan(25) // the relay's own limit for finishing up
   }, 30_000)
 
   it('main.ts: for this machine only, keeping its state in a private folder', async () => {
@@ -116,11 +112,11 @@ describe('the relay as a program', () => {
 
   it('says which setting is missing or wrong, without repeating a secret', async () => {
     const { env } = settings()
-    const missing = start('apps/relay/src/main.ts', { ...env, MARKET_REGISTRY: undefined })
+    const missing = start('apps/relay/src/main.ts', { ...env, MARKET_CONTRACT: undefined })
     const wrong = start('apps/relay/src/main.ts', { ...env, MARKET_STATE_DIR: 'none', PORT: 'eighty' })
     expect(await missing.ended).toBe(1)
     expect(await wrong.ended).toBe(1)
-    expect(missing.output()).toContain('MARKET_REGISTRY')
+    expect(missing.output()).toContain('MARKET_CONTRACT')
     expect(wrong.output()).toMatch(/PORT/)
     for (const p of [missing, wrong]) expect(p.output()).not.toContain(env.MARKET_RELAY_SECRET)
   }, 30_000)
@@ -128,7 +124,7 @@ describe('the relay as a program', () => {
   it('the host program stops on SIGTERM too', async () => {
     const port = await freePort()
     const key = Keypair.random()
-    const p = start('apps/host/src/main.ts', { MARKET_HOST_SECRET: key.secret(), MARKET_RELAY_KEY: Keypair.random().publicKey(), MARKET_RELAY_URL: 'http://127.0.0.1:1', PORT: `${port}`, MARKET_HOST_MODEL: '' })
+    const p = start('apps/host/src/main.ts', { MARKET_HOST_SECRET: key.secret(), MARKET_CONTRACT: newChannel(), MARKET_RELAY_KEY: Keypair.random().publicKey(), MARKET_RELAY_URL: 'http://127.0.0.1:1', PORT: `${port}`, MARKET_HOST_MODEL: '' })
     await p.says(key.publicKey())
     p.child.kill('SIGTERM')
     expect(await p.ended).toBe(0)

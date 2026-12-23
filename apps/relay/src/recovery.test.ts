@@ -63,16 +63,18 @@ function mortalStore(store: RelayStore, { step }: Life): RelayStore {
 
 function mortalChain(chain: RelayChain, { step }: Life): RelayChain {
   /** Before the transaction is sent, and after it went through but before the relay hears of it. */
-  const around = async (send: () => Promise<string>) => {
+  const around = async <T>(send: () => Promise<T>) => {
     await step()
-    const hash = await send()
+    const sent = await send()
     await step()
-    return hash
+    return sent
   }
   return {
     ...chain,
-    recordJob: (h, s, p, onSigned) => around(() => chain.recordJob(h, s, p, async (tx) => (await onSigned(tx), await step()))),
-    payHost: (o, a, onSigned) => around(() => chain.payHost(o, a, async (tx) => (await onSigned(tx), await step()))),
+    openAuction: (...a) => around(() => chain.openAuction(...a)),
+    award: (...a) => around(() => chain.award(...a)),
+    complete: (...a) => around(() => chain.complete(...a)),
+    closeUnpaid: (...a) => around(() => chain.closeUnpaid(...a)),
     closeChannel: (...a) => around(() => chain.closeChannel(...a)),
     settleChannel: (...a) => around(() => chain.settleChannel(...a)),
     anchorReceipts: (...a) => around(() => chain.anchorReceipts(...a)),
@@ -93,7 +95,7 @@ async function session(at: number, onDisk: boolean) {
   const dir = mkdtempSync(join(tmpdir(), 'market-relay-'))
   dirs.push(dir)
   const fc = fakeChain()
-  const { id, key } = fc.open()
+  const { id, key, market } = fc.open()
   const host = steadyHost((spec) => (spec === undefined ? 1 : (spec as { n: number }).n / 1000))
   const life = mortal(at)
   let restarts = 0
@@ -103,6 +105,7 @@ async function session(at: number, onDisk: boolean) {
   const start = async (alive: Life) => {
     const store = onDisk ? mortalStore(new FileStore(dir), alive) : undefined
     const { relay } = await makeRelay({ current: host.script }, { chain: mortalChain(fc.chain, alive), store, channelCheckMs: 0 }, fc)
+    await relay.tidyUp()
     target = await listen(relayHttp(relay))
     return { relay, alive }
   }
@@ -138,7 +141,7 @@ async function session(at: number, onDisk: boolean) {
     })
   })
 
-  const client = new MarketClient({ relayUrl: front, channel: id, key, relayKey: RELAY, pollMs: 2, payAheadMs: 60_000 })
+  const client = new MarketClient({ relayUrl: front, channel: id, key, market, maxPricePerSec: PRICE, relayKey: RELAY, pollMs: 2, payAheadMs: 60_000 })
   const errors: string[] = []
   const run = async (spec: JobSpec, seconds: bigint) => {
     try {
@@ -156,7 +159,7 @@ async function session(at: number, onDisk: boolean) {
     await current.relay.sweep()
     await sleep(5)
   }
-  return { client, closed, errors, restarts, calls: fc.calls, steps: life.steps(), channel: id, relay: current.relay }
+  return { client, closed, errors, restarts, calls: fc.calls, auctions: fc.auctions, steps: life.steps(), channel: id, relay: current.relay }
 }
 
 /** Try every moment, a few at a time. */
@@ -177,14 +180,16 @@ async function everyMoment(onDisk: boolean, check: (at: number, s: Awaited<Retur
 
 describe('review 4, findings 1 and 6: a relay that stops dead at any moment', () => {
   it('with a state folder: loses no receipt, pays the host exactly once per job, and closes at the right amount', async () => {
-    const steps = await everyMoment(true, (at, { client, closed, calls, channel, relay }) => {
+    const steps = await everyMoment(true, (at, { client, closed, calls, auctions, channel, relay }) => {
       const where = `died at step ${at}: ${calls.join(', ')}`
       const receipts = client.receipts.map((r) => r.receipt)
       const amounts = receipts.map((r) => BigInt(r.amount))
       expect(amounts.reduce((a, b) => a + b, 0n), where).toBe(client.spent)
       // The host is paid once for every job the agent was charged for, whenever the relay went down.
       expect(calls.filter((c) => c.startsWith('pay ')).sort(), where).toEqual(amounts.map((a) => `pay ${a}`).sort())
-      expect(calls.filter((c) => c.startsWith('record ')).sort(), where).toEqual(receipts.map((r) => `record 0 ${r.seconds} ${r.amount}`).sort())
+      for (const r of receipts) expect(auctions[r.auction], where).toMatchObject({ state: 'paid', seconds: r.seconds, winner: r.hostId, price: BigInt(r.pricePerSec), job: r.jobHash })
+      // Nothing that was won is left hanging. An auction the relay went down in the middle of stays open for good.
+      expect(auctions.filter((a) => a.state === 'awarded' || a.state === 'accepted'), where).toEqual([])
       expect(relay.counts.payouts, where).toBe(0)
       // The chain gets a root that covers exactly those jobs.
       expect(closed, where).toMatchObject({ count: receipts.length, total: client.spent.toString(), root: receiptsRoot(receipts).toString('hex') })
@@ -204,7 +209,7 @@ describe('review 4, findings 1 and 6: a relay that stops dead at any moment', ()
       expect(auditReceipts(client.receipts, { relay: RELAY, channel, expectedRoot: closed.root }).problems, where).toEqual([])
       expect(new Set(calls.filter((c) => c.startsWith('close '))), where).toEqual(new Set([`close ${client.spent}`]))
       // What the relay had not paid out yet is forgotten with it. It must not be paid twice.
-      for (const kind of ['pay', 'record']) expect(calls.filter((c) => c.startsWith(`${kind} `)).length, where).toBeLessThanOrEqual(2)
+      expect(calls.filter((c) => c.startsWith('pay ')).length, where).toBeLessThanOrEqual(2)
     })
   }, 60_000)
 })

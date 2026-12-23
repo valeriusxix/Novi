@@ -1,16 +1,16 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { Account, Keypair, nativeToScVal, rpc, SorobanDataBuilder, xdr, type Transaction } from '@stellar/stellar-sdk'
 import { describe, expect, it } from 'vitest'
-import { verifyCommitment, TESTNET, type JobSpec, type JobStatus } from '../../../packages/core/src/index.ts'
-import { MarketClient, type MarketClientOptions } from '../../../packages/sdk/src/index.ts'
+import { verifyCommitment, TESTNET } from '../../../packages/core/src/index.ts'
+import { MarketClient, type MarketClientOptions, type MarketReader } from '../../../packages/sdk/src/index.ts'
 import { relayHttp } from './http.ts'
-import { fakeRelay, fakeRpc, honestHost, listen, makeRelay, newChannel, PRICE, RELAY, sleep, SPEC, steadyHost, voucher, type HostScript } from './testkit.ts'
+import { fakeRelay, fakeRpc, honestHost, listen, makeRelay, newChannel, PRICE, RELAY, scriptedMarket, sleep, SPEC, startJob, steadyHost, voucher, type HostScript } from './testkit.ts'
 
 /** Review 4: what the SDK does when the relay, the network or a job lets it down. */
 
 const DONE = { n: 1000, primes: 168 }
-const client = (url: string, c: { id: string; key: Keypair }, over: Partial<MarketClientOptions> = {}) =>
-  new MarketClient({ relayUrl: url, channel: c.id, key: c.key, relayKey: RELAY, pollMs: 5, payAheadMs: 60_000, ...over })
+const client = (url: string, c: { id: string; key: Keypair; market?: MarketReader }, over: Partial<MarketClientOptions> = {}) =>
+  new MarketClient({ relayUrl: url, channel: c.id, key: c.key, market: c.market ?? scriptedMarket(), maxPricePerSec: PRICE, relayKey: RELAY, pollMs: 2, payAheadMs: 60_000, ...over })
 
 /** A real relay behind something that can get in the way: `meddle` may answer or drop a request itself (and then returns true). */
 async function relayBehind(script: { current: HostScript }, meddle: (req: IncomingMessage, res: ServerResponse, body: string) => boolean | 'drop answer') {
@@ -154,10 +154,11 @@ describe('finding 5: a failed job costs the agent nothing', () => {
 })
 
 describe('the SDK only counts what it signed', () => {
-  const base = { jobId: 'job-1', hostId: 0, pricePerSec: PRICE.toString(), paidSeconds: 1, payDueInMs: 0 }
+  const base = { jobId: 'job-1', auction: 0, hostId: 0, pricePerSec: PRICE.toString(), paidSeconds: 1, payDueInMs: 0 }
 
   it('does not take a relay\'s word for seconds it never paid', async () => {
     const amounts: bigint[] = []
+    const chain = scriptedMarket()
     let polls = 0
     const url = await fakeRelay((method, path, body) => {
       if (path === '/jobs') return { ...base, state: 'pending', paidSeconds: 0, cumulative: '0' }
@@ -166,8 +167,8 @@ describe('the SDK only counts what it signed', () => {
         return { ...base, state: 'running', cumulative: '0' } // claims not to have taken it
       }
       return { ...base, state: polls++ > 3 ? 'stopped' : 'running', cumulative: (3n * PRICE).toString() } // and then claims three seconds
-    })
-    const agent = client(url, { id: newChannel(), key: Keypair.random() })
+    }, { chain })
+    const agent = client(url, { id: newChannel(), key: Keypair.random(), market: chain })
     await expect(agent.rentCompute(SPEC, { maxSpend: '0.05' })).rejects.toThrow(/without a receipt/)
     expect(new Set(amounts)).toEqual(new Set([PRICE]))
     expect(agent.spent).toBe(0n)
@@ -191,7 +192,7 @@ describe('the SDK only counts what it signed', () => {
       if (!path.endsWith('/restore')) return { cumulative: '0', sig: null }
       seen.push(body)
       return { cumulative: (9n * PRICE).toString(), sig: null }
-    })
+    }, { summary: false })
     ;(agent as unknown as { relayUrl: string }).relayUrl = greedy
     await expect(agent.sync()).rejects.toThrow(/more than this client has signed/)
     expect(seen[0]).toMatchObject({ have: 0, amount: (2n * PRICE).toString() })
@@ -277,8 +278,7 @@ describe('what the relay reports about a job', () => {
   it('includes how many receipts it holds, so a client notices when some are gone', async () => {
     const { relay, open } = await makeRelay({ current: honestHost(new Map(), { output: DONE }) })
     const { id, key } = open()
-    const spec: JobSpec = SPEC
-    const job: JobStatus = await relay.createJob(id, key.publicKey(), spec)
+    const job = await startJob(relay, id, key.publicKey())
     expect(job.receipts).toBe(0)
     expect((await relay.pay(job.jobId, key.publicKey(), PRICE, voucher(key, id, PRICE))).receipts).toBe(1)
   })

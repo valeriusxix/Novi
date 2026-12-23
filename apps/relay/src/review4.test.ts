@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AUTH_HEADER, ReplayGuard, signRequest, TxRejectedError, TxUnknownError, type JobSpec } from '../../../packages/core/src/index.ts'
 import { relayHttp } from './http.ts'
 import type { Relay } from './relay.ts'
-import { fakeChain, HOST_URL, honestHost, hostKey, LEDGER, listen, makeRelay, newChannel, PRICE, RELAY, sleep, SPEC, steadyHost, voucher, type HostScript } from './testkit.ts'
+import { fakeChain, HOST_URL, honestHost, hostKey, LEDGER, listen, makeRelay, newChannel, ORDER, PRICE, RELAY, sleep, SPEC, startJob, steadyHost, voucher, type HostScript } from './testkit.ts'
 
 /**
  * Regression tests for the fourth review: each block names the finding it
@@ -41,7 +41,7 @@ type Channel = { id: string; key: Keypair }
 /** Run one job paid for `seconds`, and say how it ended. */
 async function job(relay: Relay, { id, key }: Channel, seconds = 1, spec: JobSpec = SPEC) {
   const signer = key.publicKey()
-  let st = await relay.createJob(id, signer, spec)
+  let st = await startJob(relay, id, signer, { spec })
   for (let i = 0; i < seconds; i++) {
     const amount = BigInt(st.cumulative) + PRICE
     st = await relay.pay(st.jobId, signer, amount, voucher(key, id, amount))
@@ -61,7 +61,7 @@ describe('finding 3: the relay does not remember for ever', () => {
     const { relay, open } = await makeRelay(script, { settleIdleMs: 0 })
     const [used, unused, closed] = [open(), open(), open()]
     await job(relay, used)
-    await relay.createJob(unused.id, unused.key.publicKey(), SPEC)
+    await startJob(relay, unused.id, unused.key.publicKey())
     await job(relay, closed)
     await relay.close(closed.id, closed.key.publicKey())
     await sleep(5)
@@ -97,7 +97,7 @@ describe('finding 4: a channel can always be closed', () => {
     expect(calls).toEqual(['close 0']) // and there is nothing to anchor
     await expect(relay.close(c.id, c.key.publicKey())).resolves.toMatchObject({ closeTx: 'tx' }) // asking again changes nothing
     expect(calls).toEqual(['close 0'])
-    await expect(relay.createJob(c.id, c.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 400, message: /closed/ })
+    await expect(startJob(relay, c.id, c.key.publicKey())).rejects.toMatchObject({ status: 400, message: /closed/ })
   })
 
   it('keeps trying by itself after a close that did not go through', async () => {
@@ -110,7 +110,7 @@ describe('finding 4: a channel can always be closed', () => {
     const refused = relay.close(c.id, c.key.publicKey())
     await expect(refused).rejects.toMatchObject({ status: 502, message: /keeps trying/ })
     await expect(refused).rejects.not.toThrow(/10\.0\.0\.7/) // what went wrong inside is for the log
-    await expect(relay.createJob(c.id, c.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 400 })
+    await expect(startJob(relay, c.id, c.key.publicKey())).rejects.toMatchObject({ status: 400 })
     chain.closeChannel = closeChannel
     chain.anchorReceipts = async () => Promise.reject(new Error('busy'))
     await sweep(relay)
@@ -156,7 +156,7 @@ describe('finding 4: a channel can always be closed', () => {
   it('does not replace a longer list it anchored earlier and has since forgotten', async () => {
     const { relay, open, anchors, calls } = await makeRelay({ current: honestHost(new Map()) })
     const c = open({ withdrawn: 3n * PRICE, closeEffectiveAtLedger: LEDGER, deposited: 3n * PRICE })
-    anchors.set(c.id, { root: Buffer.alloc(32, 7), count: 2, total: 3n * PRICE })
+    anchors.set(c.id, { root: Buffer.alloc(32, 7), count: 2, total: 3n * PRICE, ledger: 1 })
     await expect(relay.close(c.id, c.key.publicKey())).resolves.toMatchObject({ count: 2, total: (3n * PRICE).toString(), root: '07'.repeat(32) })
     expect(calls).toEqual([])
   })
@@ -182,7 +182,7 @@ describe('finding 5: a failed job costs nothing', () => {
     const next = await job(relay, c)
     expect(next).toMatchObject({ state: 'done', cumulative: (2n * PRICE).toString() })
     await relay.close(c.id, c.key.publicKey())
-    expect(calls).toEqual([`record 0 1 ${PRICE}`, `pay ${PRICE}`, `record 0 1 ${PRICE}`, `pay ${PRICE}`, `close ${2n * PRICE}`, `anchor 2 ${2n * PRICE}`])
+    expect(calls).toEqual([`pay ${PRICE}`, `pay ${PRICE}`, `close ${2n * PRICE}`, `anchor 2 ${2n * PRICE}`])
   })
 
   it('still charges what was already collected on chain because the payer was closing', async () => {
@@ -208,63 +208,38 @@ describe('finding 5: a failed job costs nothing', () => {
       const st = await job(relay, c)
       await relay.poll(st.jobId, c.key.publicKey())
     }
-    await expect(relay.createJob(c.id, c.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 429 })
+    await expect(startJob(relay, c.id, c.key.publicKey())).rejects.toMatchObject({ status: 429 })
     const other = open()
-    await expect(relay.createJob(other.id, other.key.publicKey(), SPEC)).resolves.toMatchObject({ state: 'pending' })
-    pass(11_000)
+    await expect(startJob(relay, other.id, other.key.publicKey())).resolves.toMatchObject({ state: 'pending' })
+    pass(31_000)
     await relay.announce(hostKey.publicKey(), HOST_URL)
-    await expect(relay.createJob(c.id, c.key.publicKey(), SPEC)).resolves.toMatchObject({ state: 'pending' })
+    await expect(startJob(relay, c.id, c.key.publicKey())).resolves.toMatchObject({ state: 'pending' })
   })
 })
 
 describe('finding 6: a host is never paid twice for one job', () => {
-  async function withPayout(outcome: 'pending' | 'success' | 'expired' | 'unknown') {
-    const log: string[] = []
-    const { relay, open, chain, calls } = await makeRelay({ current: honestHost(new Map(), { output: DONE }) }, { log: (m) => log.push(m) })
+  it('looks at the auction again when it did not learn what became of a payout', async () => {
+    const { relay, open, chain, calls } = await makeRelay({ current: honestHost(new Map(), { output: DONE }) })
+    const pay = chain.complete
     let sent = 0
-    chain.payHost = async (_to, amount, onSigned) => {
-      const tx = { hash: `pay-${++sent}`, maxTime: 1 }
-      await onSigned(tx)
-      calls.push(`pay ${amount}`)
-      if (sent === 1) throw new TxUnknownError(tx, 'the RPC went away')
-      return tx.hash
+    chain.complete = async (id, seconds) => {
+      const hash = await pay(id, seconds)
+      if (++sent === 1) throw new TxUnknownError({ hash, maxTime: 1 }, 'the RPC went away') // it did go through
+      return hash
     }
-    let now = outcome
-    chain.txOutcome = async () => now
     await job(relay, open())
     await sleep(5)
-    expect(calls.filter((c) => c.startsWith('pay'))).toHaveLength(1)
-    await sweep(relay, 3)
-    return { relay, log, sent: () => sent, become: (o: typeof outcome) => (now = o) }
-  }
-
-  it('waits while a transaction may still go through, and stops once it did', async () => {
-    const { relay, sent, become } = await withPayout('pending')
-    expect(sent()).toBe(1)
     expect(relay.counts.payouts).toBe(1)
-    become('success')
-    await sweep(relay)
-    expect(sent()).toBe(1)
+    await sweep(relay, 3)
+    expect(sent).toBe(1)
+    expect(calls).toEqual([`pay ${PRICE}`])
     expect(relay.counts.payouts).toBe(0)
-  })
-
-  it('pays again once it is certain that the first one never took effect', async () => {
-    const { relay, sent } = await withPayout('expired')
-    expect(sent()).toBe(2)
-    expect(relay.counts.payouts).toBe(0)
-  })
-
-  it('leaves it to the operator when nobody can tell any more', async () => {
-    const { relay, sent, log } = await withPayout('unknown')
-    expect(sent()).toBe(1)
-    expect(relay.counts.payouts).toBe(0)
-    expect(log.some((l) => /gave up.*pay-1.*by hand/.test(l))).toBe(true)
   })
 
   it('tries a payout the chain refuses less and less often, then gives up', async () => {
     const { relay, open, chain } = await makeRelay({ current: honestHost(new Map(), { output: DONE }) })
     let tries = 0
-    chain.payHost = async () => {
+    chain.complete = async () => {
       tries++
       throw new TxRejectedError('op_no_destination')
     }
@@ -320,7 +295,7 @@ describe('findings 16 and 19: HTTP', () => {
   it('answers 400 to a voucher that is not one', async () => {
     const { call, open } = await server()
     const { id, key } = open()
-    const { body } = await call(key, 'POST', '/jobs', { channel: id, spec: SPEC })
+    const { body } = await call(key, 'POST', '/jobs', { channel: id, ...ORDER })
     const pay = (data: unknown) => call(key, 'POST', `/jobs/${body.jobId}/pay`, data)
     const sig = voucher(key, id, PRICE).toString('base64')
     for (const bad of [{}, { amount: PRICE.toString() }, { sig }, { amount: 100000, sig }, { amount: '1e5', sig }, { amount: '-1', sig }, { amount: 'x', sig }, { amount: PRICE.toString(), sig: 'AA==' }, { amount: PRICE.toString(), sig: {} }]) {
@@ -359,11 +334,11 @@ describe('findings 16 and 19: HTTP', () => {
     const accept = vi.spyOn(ReplayGuard.prototype, 'accept')
     const { call, open, relay } = await server()
     const { id, key } = open()
-    const job = (await call(key, 'POST', '/jobs', { channel: id, spec: SPEC })).body
+    const job = (await call(key, 'POST', '/jobs', { channel: id, ...ORDER })).body
     accept.mockClear()
     const stranger = Keypair.random()
     expect((await call(stranger, 'POST', '/hosts/announce', { url: 'http://x.example' })).status).toBe(403)
-    expect((await call(stranger, 'POST', '/jobs', { channel: id, spec: SPEC })).status).toBe(401)
+    expect((await call(stranger, 'POST', '/jobs', { channel: id, ...ORDER })).status).toBe(401)
     expect((await call(stranger, 'POST', '/jobs', { channel: newChannel(), spec: SPEC })).status).toBe(404)
     expect((await call(stranger, 'GET', `/jobs/${job.jobId}`)).status).toBe(401)
     expect((await call(stranger, 'GET', '/jobs/none')).status).toBe(404)
@@ -401,12 +376,12 @@ describe('finding 1: a relay that is told to stop', () => {
     host.jobs.clear() // so the next job in line is done at once
     const other = await job(relay, idle)
     host.jobs.get(other.jobId)!.state = 'stopped'
-    host.jobs.set(running.jobId, { spec: SPEC, paid: 2, state: 'running' })
+    host.jobs.set(running.jobId, { spec: SPEC, salt: '', paid: 2, state: 'running' })
     setTimeout(() => (host.jobs.get(running.jobId)!.state = 'stopped'), 300)
 
     const stopped = relay.shutdown({ settle: true, timeoutMs: 5_000 })
     await expect(relay.pay(running.jobId, busy.key.publicKey(), 3n * PRICE, voucher(busy.key, busy.id, 3n * PRICE))).rejects.toMatchObject({ status: 402, message: /restarting/ })
-    await expect(relay.createJob(idle.id, idle.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 503 })
+    await expect(startJob(relay, idle.id, idle.key.publicKey())).rejects.toMatchObject({ status: 503 })
     expect(await stopped).toEqual({ jobs: 0, uncollected: 0n, payouts: 0 })
     // The agent can still ask how its job ended.
     expect(await relay.poll(running.jobId, busy.key.publicKey())).toMatchObject({ state: 'stopped', receipt: { receipt: { seconds: 2 } } })
@@ -436,7 +411,7 @@ describe('finding 1: vouchers do not wait for ever to be collected', () => {
     pass(8 * 24 * HOUR)
     await sweep(relay, 2)
     expect(calls.slice(1)).toEqual([`close ${PRICE}`, `anchor 1 ${PRICE}`])
-    await expect(relay.createJob(c.id, c.key.publicKey(), SPEC)).rejects.toMatchObject({ status: 400, message: /closed/ })
+    await expect(startJob(relay, c.id, c.key.publicKey())).rejects.toMatchObject({ status: 400, message: /closed/ })
   })
 
   it('leaves a busy channel alone', async () => {
