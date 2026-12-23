@@ -147,7 +147,6 @@ const STARLIGHT = `
 precision mediump float; varying float shine;
 void main() { float d = length(gl_PointCoord - .5) * 2.; float a = (1. - smoothstep(.5, 1., d)) * (.12 + shine * shine * .55); gl_FragColor = vec4(vec3(.93, .93, .98) * a, a); }`
 
-const SURFACE_PX = 768
 const STARS = 240
 
 export class MoonPainter {
@@ -157,12 +156,17 @@ export class MoonPainter {
   private sky: WebGLProgram
   private corners: WebGLBuffer
   private stars: WebGLBuffer
-  private surfaces = new Map<number, WebGLTexture>()
+  private surfaces = new Map<number, { texture: WebGLTexture; px: number }>()
 
-  /** Null if this browser has no WebGL. */
+  /** Null if this browser cannot do it. */
   static on(canvas: HTMLCanvasElement): MoonPainter | null {
-    const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: false })
-    return gl && new MoonPainter(gl)
+    try {
+      const gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: false })
+      return gl && new MoonPainter(gl)
+    } catch (e) {
+      console.warn(e)
+      return null
+    }
   }
 
   private constructor(gl: WebGLRenderingContext) {
@@ -189,18 +193,21 @@ export class MoonPainter {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
-  private surfaceOf(hostId: number): WebGLTexture {
+  /** A host's surface, fine enough for a moon of this radius in pixels. */
+  private surfaceOf(hostId: number, radius: number): WebGLTexture {
+    const px = radius > 160 ? 768 : 256
     const known = this.surfaces.get(hostId)
-    if (known) return known
+    if (known && known.px >= px) return known.texture
     const { gl } = this
+    if (known) gl.deleteTexture(known.texture)
     const texture = gl.createTexture()!
     gl.bindTexture(gl.TEXTURE_2D, texture)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SURFACE_PX, SURFACE_PX, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, px, px, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v)
     const target = gl.createFramebuffer()
     gl.bindFramebuffer(gl.FRAMEBUFFER, target)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0)
-    gl.viewport(0, 0, SURFACE_PX, SURFACE_PX)
+    gl.viewport(0, 0, px, px)
     gl.disable(gl.BLEND)
     gl.useProgram(this.surface)
     const look = LOOKS[hostId % LOOKS.length]
@@ -210,13 +217,13 @@ export class MoonPainter {
     gl.enable(gl.BLEND)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.deleteFramebuffer(target)
-    this.surfaces.set(hostId, texture)
+    this.surfaces.set(hostId, { texture, px })
     return texture
   }
 
   draw(width: number, height: number, dpr: number, bodies: Body[], sky: boolean) {
     const { gl } = this
-    const textures = bodies.map((b) => this.surfaceOf(b.hostId))
+    const textures = bodies.map((b) => this.surfaceOf(b.hostId, b.r * dpr))
     const { canvas } = gl
     const [w, h] = [Math.round(width * dpr), Math.round(height * dpr)]
     if (canvas.width !== w || canvas.height !== h) Object.assign(canvas, { width: w, height: h })
@@ -249,7 +256,7 @@ export class MoonPainter {
   }
 
   dispose() {
-    for (const texture of this.surfaces.values()) this.gl.deleteTexture(texture)
+    for (const { texture } of this.surfaces.values()) this.gl.deleteTexture(texture)
     this.surfaces.clear()
   }
 }

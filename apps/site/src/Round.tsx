@@ -51,6 +51,8 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
   const bodies = useRef(new Map<number, Body>())
   const frame = useRef(0)
   const [size, setSize] = useState({ w: 0, h: 0 })
+  /** Without WebGL the moons are plain discs. */
+  const [plain, setPlain] = useState(false)
 
   useLayoutEffect(() => {
     const el = box.current!
@@ -59,8 +61,16 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
     const watch = new ResizeObserver(measure)
     watch.observe(el)
     painter.current = MoonPainter.on(canvas.current!)
+    setPlain(!painter.current)
+    const lost = () => {
+      painter.current = null
+      setPlain(true)
+    }
+    const surface = canvas.current!
+    surface.addEventListener('webglcontextlost', lost)
     return () => {
       watch.disconnect()
+      surface.removeEventListener('webglcontextlost', lost)
       painter.current?.dispose()
       painter.current = null
     }
@@ -125,9 +135,17 @@ export function Round({ shown, wide = false, label }: { shown: Shown; wide?: boo
             <circle cx={place.cx} cy={place.cy} r={place.ring} className="ring-gone" strokeDasharray={`${around * gone} ${around}`} transform={`rotate(-90 ${place.cx} ${place.cy})`} />
           )}
           {Array.from({ length: SLOTS }, (_, i) => i >= bids.length && <circle key={i} cx={place.slot(i).x} cy={place.slot(i).y} r={3} className="slot" />)}
+          {plain &&
+            bids.map(({ hostId }, i) =>
+              hostId === winner ? (
+                <circle key={hostId} cx={place.cx} cy={place.cy} r={place.ring * 0.62} className={shown.forfeited ? 'moon-dark' : 'moon-full'} />
+              ) : (
+                <circle key={hostId} cx={place.slot(i).x} cy={place.slot(i).y} r={place.ring * 0.15} className="moon-dark" />
+              ),
+            )}
         </svg>
       )}
-      <canvas ref={canvas} aria-hidden="true" />
+      <canvas ref={canvas} hidden={plain} aria-hidden="true" />
       {w > 0 &&
         bids.map(({ hostId, unreadable }, i) => {
           if (hostId === winner) return null
