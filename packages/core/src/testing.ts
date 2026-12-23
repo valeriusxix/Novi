@@ -1,0 +1,146 @@
+import { Keypair, scValToNative, StrKey } from '@stellar/stellar-sdk'
+import { LocalBeacon, roundAt } from './beacon.ts'
+import { jobTag, JOB_STATES, PAPERS, readHost, readJob, type Call, type Job, type JobState, type MarketConfig, type MarketContract, type MarketHost, type Paper } from './market.ts'
+import { CLIENT, sealKeyFrom } from './seal.ts'
+import type { Caller, SentTx } from './soroban.ts'
+
+/**
+ * A market in memory, for tests of the programs around the contract. It keeps
+ * what is posted, bid, delivered and rejected, without any of the contract's
+ * rules, and notes every call. (The contract itself is tested in
+ * contracts/market, and with everything around it by `npm run local`.)
+ */
+export class FakeMarket {
+  readonly id = StrKey.encodeContract(Buffer.alloc(32, 7))
+  readonly operator = Keypair.random()
+  readonly judge = Keypair.random()
+  readonly beacon: LocalBeacon
+  /** Calls that were made, by whom, with plain values. */
+  readonly sent: { fn: string; by: string; args: unknown[] }[] = []
+  /** Makes the next call fail. */
+  failNext?: Error
+  private raw: Record<string, unknown>[] = []
+  private rawHosts: Record<string, unknown>[] = []
+  private boxes = new Map<string, Uint8Array>()
+  private papers = new Map<string, Uint8Array>()
+
+  constructor() {
+    this.beacon = new LocalBeacon(Math.floor(Date.now() / 1000) - 1000, 1)
+  }
+
+  /** What the programs under test take. */
+  get contract(): MarketContract {
+    return this as unknown as MarketContract
+  }
+
+  async config(): Promise<MarketConfig> {
+    return {
+      admin: this.operator.publicKey(),
+      operator: this.operator.publicKey(),
+      judge: this.judge.publicKey(),
+      token: StrKey.encodeContract(Buffer.alloc(32, 8)),
+      sealKey: sealKeyFrom(this.operator.rawSecretKey()).publicKey,
+      judgeKey: sealKeyFrom(this.judge.rawSecretKey(), 'judge').publicKey,
+      feeBps: 100,
+      ratingUnit: 10_000_000n,
+      beaconGenesis: this.beacon.genesis,
+      beaconPeriod: this.beacon.period,
+    }
+  }
+
+  tag = (job: number) => jobTag(this.id, job)
+
+  async job(id: number): Promise<Job> {
+    return readJob(this.raw[id])
+  }
+  async jobCount(): Promise<number> {
+    return this.raw.length
+  }
+  async recent(n: number, before = 0): Promise<Job[]> {
+    const end = before || this.raw.length
+    return this.raw.slice(Math.max(0, end - n), end).reverse().map(readJob)
+  }
+  async sealed(job: number, who: number): Promise<Uint8Array | undefined> {
+    return this.boxes.get(`${job}/${who}`)
+  }
+  async paper(job: number, which: Paper): Promise<Uint8Array | undefined> {
+    return this.papers.get(`${job}/${which}`)
+  }
+  async host(id: number): Promise<MarketHost> {
+    return readHost(this.rawHosts[id])
+  }
+  async hostOf(account: string): Promise<MarketHost | undefined> {
+    const h = this.rawHosts.find((x) => x.account === account)
+    return h && readHost(h)
+  }
+
+  /** Change a job by hand, in the contract's own words. */
+  set(id: number, state: JobState, part: Record<string, unknown> = {}): void {
+    Object.assign(this.raw[id], { state: JOB_STATES.indexOf(state), ...part })
+  }
+  setPaper(id: number, which: Paper, letter: Uint8Array): void {
+    this.papers.set(`${id}/${which}`, letter)
+  }
+  setBox(id: number, who: number, box: Uint8Array): void {
+    this.boxes.set(`${id}/${who}`, box)
+  }
+
+  async send(from: Caller, { fn, args: vals }: Call): Promise<SentTx> {
+    const args = vals.map((v) => scValToNative(v) as unknown)
+    if (this.failNext) {
+      const e = this.failNext
+      this.failNext = undefined
+      throw e
+    }
+    this.sent.push({ fn, by: from.address, args })
+    return { hash: `tx${this.sent.length}`, returnValue: this.keep(fn, args) }
+  }
+
+  private keep(fn: string, args: unknown[]): unknown {
+    const now = Math.floor(Date.now() / 1000)
+    if (fn === 'register') {
+      const [account, box_key, name, hardware] = args
+      const none = { balance: 0n, locked: 0n, earned: 0n, strikes: 0, suspended_until: 0n, won: 0, done: 0, missed: 0, handed_back: 0 }
+      return this.rawHosts.push({ id: this.rawHosts.length, account, box_key, name, hardware, verified: false, rating: 500, ...none }) - 1
+    }
+    if (fn === 'post' || fn === 'post_paid') {
+      const [client, terms, box, letter] = args as [string, Record<string, unknown>, Uint8Array, Uint8Array]
+      const id = this.raw.length
+      const lock = BigInt(String(terms.lock))
+      const empty = { budget: 0n, bids: 0, hosts: [], ratings: [], commitments: [], standby: 0, unreadable: 0, tried: 0, winner: CLIENT, price: 0n, time: 0, started_at: 0n, due_at: 0n }
+      this.raw.push({ id, state: 0, client, terms, opened_at: now, round: roundAt(this.beacon, Number(terms.closes_at) + 6), deposit: lock / 10n, escrow: lock, ...empty })
+      this.setBox(id, CLIENT, box)
+      this.setPaper(id, 'job', letter)
+      return id
+    }
+    if (fn === 'bid') {
+      const [job, hostId, commitment, box, standby] = args as [number, number, Uint8Array, Uint8Array, boolean]
+      const j = this.raw[job] as { bids: number; hosts: number[]; ratings: number[]; commitments: Uint8Array[]; standby: number }
+      j.hosts.push(hostId)
+      j.ratings.push(Number(this.rawHosts[hostId].rating))
+      j.commitments.push(commitment)
+      if (standby) j.standby |= 1 << j.bids
+      j.bids++
+      this.setBox(job, hostId, box)
+    }
+    if (fn === 'award') {
+      const [job, winner, price, time, budget, , , handover] = args as [number, number, bigint, number, bigint, unknown, unknown, Uint8Array]
+      const over = winner === CLIENT
+      this.set(job, over ? 'no-winner' : 'working', { winner, price, time, budget, started_at: BigInt(now), due_at: BigInt(now + Number(time)) })
+      this.setPaper(job, 'handover', handover)
+    }
+    const paper = { deliver: 'result', reject: 'complaint' }[fn] as Paper | undefined
+    if (paper && PAPERS.includes(paper)) {
+      this.setPaper(args[0] as number, paper, args[1] as Uint8Array)
+      this.set(args[0] as number, fn === 'deliver' ? 'delivered' : 'disputed')
+    }
+    const end = { cancel: 'cancelled', expire: 'missed', settle: 'paid', approve: 'paid', split: 'split', judge: args[1] ? 'paid' : 'refunded' }[fn] as JobState | undefined
+    if (end) this.set(args[0] as number, end)
+    return undefined
+  }
+
+  /** The names of the calls so far. */
+  get calls(): string[] {
+    return this.sent.map((s) => s.fn)
+  }
+}
