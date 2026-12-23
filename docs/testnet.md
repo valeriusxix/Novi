@@ -1,37 +1,30 @@
 # On testnet
 
-`Testnet run` (Actions tab) runs the whole market on Stellar testnet: real drand rounds, real proofs checked by the contract, five hosts, and an agent that rents from them. Every run sets up a market and keys of its own, and checks each step on chain. A step that is not as expected fails the run.
+`Testnet run` (Actions tab) runs the whole market on Stellar testnet: real drand rounds, real proofs checked by the contract, x402 payments through the official library, five demo hosts, the private pool, two agents, and then the site in Chrome. Every run sets up a market and keys of its own, and checks each step and every stroop on chain. A step that is not as expected fails the run.
 
-## The run of 23 December 2026, with a private wallet
+## The run of 23 December 2026
 
-The market: [`CDT7SNOKUVBFPYQN2SWZGOYM4J2UEE52ZVMIEDDBDE22JN4JGNKPUWT4`](https://stellar.expert/explorer/testnet/contract/CDT7SNOKUVBFPYQN2SWZGOYM4J2UEE52ZVMIEDDBDE22JN4JGNKPUWT4)
-The agent's payment channel: [`CC6D556G6L3GU2OG2FFMY3Y3JNZSLXXQXS4US5V6SQDI4GUTKVUQO2JS`](https://stellar.expert/explorer/testnet/contract/CC6D556G6L3GU2OG2FFMY3Y3JNZSLXXQXS4US5V6SQDI4GUTKVUQO2JS)
+The market: [`CB4KRHQFXSBDMSRSADKOUZDJPNR6S5PKTMC6MFEXK5FT7G4Q7GN3YJJD`](https://stellar.expert/explorer/testnet/contract/CB4KRHQFXSBDMSRSADKOUZDJPNR6S5PKTMC6MFEXK5FT7G4Q7GN3YJJD)
 
-**The agent's money goes through the private pool first**, so nothing on chain links its wallet to the account that rents.
+**An agent gets its money through the private pool,** so nothing on chain links its owner's wallet to the account that posts job 5.
 
 | | |
 |---|---|
-| The wallet puts 10 XLM into [Nethermind's pool](https://stellar.expert/explorer/testnet/contract/CCVQ542UHTVJ7IMRH4A4X5IPPY5FTOHONQLFXBKRAOTSQBIIBW7RR3ZI) | [f422fdcb](https://stellar.expert/explorer/testnet/tx/f422fdcbd6f5b5fa7aea3d592b78865f90acea49ccc5f1af41c0377fe1be8beb) |
-| A private transfer, amount and recipient hidden | [7a4c6886](https://stellar.expert/explorer/testnet/tx/7a4c6886e3581e7d172dd16a860114d481a1508aa734210afb3bc81a3841ebf9) |
-| A fresh account takes 9.8 XLM out | [1c0d1774](https://stellar.expert/explorer/testnet/tx/1c0d177498229d32ed8d3857c6fbbdccad451e2fd1f16e257a15783e18d15c93) |
-| It opens the payment channel with 8 XLM | [d45bac8b](https://stellar.expert/explorer/testnet/tx/d45bac8bb07ecc6f2cd86658852f09ee82920fd166c5ebe4c9fb6a21c76b4285) |
+| The wallet puts 10 XLM into [Nethermind's pool](https://stellar.expert/explorer/testnet/contract/CCVQ542UHTVJ7IMRH4A4X5IPPY5FTOHONQLFXBKRAOTSQBIIBW7RR3ZI) | [14deff15](https://stellar.expert/explorer/testnet/tx/14deff15e0beb0633a6e7af5edb283de933a84057c97004e8016c4bcf3e7f9a9) |
+| A private transfer, amount and receiver hidden | [25c84366](https://stellar.expert/explorer/testnet/tx/25c84366fd254de5ffe2a1d1e9bfc44bc3189e2f6b6fb87ac907ac1113356ff1) |
+| A fresh account takes 9.8 XLM out | [6f151f33](https://stellar.expert/explorer/testnet/tx/6f151f330df8316d053aed2267e2865c9d8f495f5a69e5e14f21238c21ef5e5f) |
 
-**The auctions**
+**Six jobs at once**
 
-| Auction | What happened | Opened | Awarded, with proof | Host paid |
-|---|---|---|---|---|
-| 0 | Seven bids. One could not be opened and was left out, with evidence. The lowest won and never showed up: the agent paid nothing, and the host [lost 5 XLM of its bond](https://stellar.expert/explorer/testnet/tx/d39902d8153410cea60aaca471c5ac9c59f10805a487523b3e836ca878d55bb9) | [997830a8](https://stellar.expert/explorer/testnet/tx/997830a8e5fb54b6a6afa513765acfa19339f4e906188df5bc66f9b09046eca1) | [c127bc42](https://stellar.expert/explorer/testnet/tx/c127bc42cc93db16176e179c5ebe65815f97f3bff7522c5b366d33e07b417a88) | |
-| 1 | Five bids, 0.004 to 0.009 XLM. The lowest won and was paid 0.005, the runner-up's price. Counted the primes below 30 million in 1 second | [55454e61](https://stellar.expert/explorer/testnet/tx/55454e61a49da219d2c7d91f421f065ab19b3a891f6f4ac406257973bcda341f) | [c1165f75](https://stellar.expert/explorer/testnet/tx/c1165f75ef2f81464a8e135f193cfd4007e53eeda3a58f6f3695bc38f795b0f6) | [bcaa6db5](https://stellar.expert/explorer/testnet/tx/bcaa6db5e4dca0ca46cd8d753e347de4ada9896b9f270475f50cbafedf3f5f9a) |
-| 2 | A job far too long for its budget of 0.015 XLM. Stopped after 3 paid seconds | [7d9c0868](https://stellar.expert/explorer/testnet/tx/7d9c08683053905a97ccba3360a26c3c9b9f89f8d7858735d85278998746b930) | [8a4e8891](https://stellar.expert/explorer/testnet/tx/8a4e8891e92c3693d2fe3cf367803f07a6fa507cae0d14da85ddb261c08d5b86) | [c1331821](https://stellar.expert/explorer/testnet/tx/c133182172b969e41871adaf08d20bd06dd2d29b89fc968a95e331fb52cdf7b1) |
-| 3 | A top price below what any host works for. Nobody bid | [669e1fc9](https://stellar.expert/explorer/testnet/tx/669e1fc918178bf29fb9208016a042f9f51a0945a355029f71b74829cb6d7751) | [5b2a3a10](https://stellar.expert/explorer/testnet/tx/5b2a3a10b17efc259b90565b5beb1f880113c7201002e1368f44cebb0b546af2) | |
-| 4 | Rented by an MCP client with the `rent_compute` tool. 2 seconds | [be6d7d74](https://stellar.expert/explorer/testnet/tx/be6d7d74212c72c52ad462b3b4e71d9ac00701be616f1781a03549107b0bd492) | [ff24bb72](https://stellar.expert/explorer/testnet/tx/ff24bb72de73dedc5d746e4a7512abaf9b4beb0f0ad00898f22c4de796829fa2) | [2032414f](https://stellar.expert/explorer/testnet/tx/2032414f8f373a2ac329b1bbd56cf9a936316242f8855ded7764996a82400489) |
+| Job | What happened | On chain |
+|---|---|---|
+| 0 | Posted with the client's own transaction. Five sealed bids. Host 0 won at 0.3 XLM, did it, and got five stars | [posted](https://stellar.expert/explorer/testnet/tx/4aab9940fee5d73e627d9374075be2609fd6f34b1f7c30ee157290d324ce0702), [awarded, with proof](https://stellar.expert/explorer/testnet/tx/896f3c76e0fdc45f757de10cc1e03b24a09f7ef94f1a35058e888a15dbddfcb3), [approved](https://stellar.expert/explorer/testnet/tx/327b11cbc3044965133859fd2cbabd62454eec478e69cac5c14cd6934f2fb034) |
+| 1 | The client never came back, so the host was paid when the time to look was over | [awarded](https://stellar.expert/explorer/testnet/tx/3e815164079cd20e32c8ff7e3d3609cac61c7baf7e2fc7821275e73d17a6564c), [paid](https://stellar.expert/explorer/testnet/tx/30726de0fd9e382773838c1881ca21a6f58538e2746dc9efe3247418d62f5de2) |
+| 2 | Host 5 paid its deposit of 0.5 XLM over x402, won with the best score of six, and never delivered. It lost the deposit: half went to the client, half is gone for good. The next best bid took over and did the job for 0.4 XLM | [x402 deposit](https://stellar.expert/explorer/testnet/tx/494e5602c9c2279f7a901db12448bbe3763d013d89f53591d40e03201e5513d6), [bid](https://stellar.expert/explorer/testnet/tx/06e60602be9e578ba9445b6ed9ce0036db21afbb2f5bc85de351b7abe2fcd070), [awarded](https://stellar.expert/explorer/testnet/tx/8919498cc2bb1ed9f821b5a785e7c2fb2ab80432f84a36b42578d45959faac78), [slashed](https://stellar.expert/explorer/testnet/tx/01da15e8815de1ca5677ae21702fce7b7491092ef80d15054d27000fecbf7227), [awarded again](https://stellar.expert/explorer/testnet/tx/67ef8a55e4fd0df96dcb68a4ad8724c5199ed2f4343cdac83340ddec8d386702) |
+| 3 | Host 6 delivered a wrong result. The client rejected it, the judge did the work again, and the client had its money back and half of the host's deposit | [awarded](https://stellar.expert/explorer/testnet/tx/beb685b3a44f95d35f51ccbe5c5b141833ffaa7ba81036fb2229f7d792608743), [rejected](https://stellar.expert/explorer/testnet/tx/45921210fc1865caee459fbd200d5faad6e9fd27634b6c1e01cee9cf8a6ffdc6) |
+| 4 | Two agents that have nothing but the MCP server. One put out a job in words over x402, the other bid, did it and was paid | [awarded](https://stellar.expert/explorer/testnet/tx/46e853990faed2e2277ba968040cfd94854cd1c98a3cf45a729c4d7cd96c50f9) |
+| 5 | Posted by the agent with the private money. One x402 payment of 5 XLM went straight into the contract. The agent sent no transaction of its own from start to finish | [x402 payment](https://stellar.expert/explorer/testnet/tx/041ff396373cb1a35d4a1465ac7adeb1304d939055c647fa405f1898b66506bc), [posted](https://stellar.expert/explorer/testnet/tx/41f8fe23c7f71ed9b4fa69ed375229ce5a9933513147b48b57ea16f6d26f0d14), [awarded](https://stellar.expert/explorer/testnet/tx/518dedbcf1d416f4902a85c47edf24ccf9c2216490aea264c0ee3e495b2d60eb), [approved](https://stellar.expert/explorer/testnet/tx/dfcd820c6f6685266d9e1e5bab984d0e21e841f73a0073846bb81611c010a0d2) |
 
-**The end:** the relay [closes the channel](https://stellar.expert/explorer/testnet/tx/a638e13bd4bb4970cb016f7368019117d695afd5ac796e5fabdf7e6219e2e9c2) at 0.03 XLM, the rest goes back to the agent's account, and it [anchors the receipts](https://stellar.expert/explorer/testnet/tx/fac101b64492657d5f9a943f145924856b695262d17e99053a7a55809336b848). The audit then checks all three against their auctions.
+**Then the site, in Chrome.** Starting from an empty browser it made an account, posted two jobs, joined as a host, bid for one of them, delivered it and approved both: [job 6 awarded to a demo host](https://stellar.expert/explorer/testnet/tx/3d3fdd1c1f57ecc5d40b62240766597c36b5b4bdaee90f141a43da0598d393a0), [job 7 awarded to the browser](https://stellar.expert/explorer/testnet/tx/c072ba2aa7b59acbd1462a2ab217f931a85ff3841f7a4e8fd9968596b5d179fd)
 
-The latest run, also with a private wallet, is at [`CD7B6Q2HW7ZN2OYV7HY7KEIEZWZKGEPP3W34X5BXJ3WOIKWPS6GCEP4C`](https://stellar.expert/explorer/testnet/contract/CD7B6Q2HW7ZN2OYV7HY7KEIEZWZKGEPP3W34X5BXJ3WOIKWPS6GCEP4C). Three different hosts won there, one of them a job for a small language model, and then a test rented through the site in Chrome, starting with no wallet, with the channel [`CBMTBBV5MHSTLN5UQDA6PLVCOYE3K6ARQI4JBK6RCCP5XITK5CXFNEXO`](https://stellar.expert/explorer/testnet/contract/CBMTBBV5MHSTLN5UQDA6PLVCOYE3K6ARQI4JBK6RCCP5XITK5CXFNEXO).
-
-An earlier run, funded without the pool, is at [`CB2LYIWPVNEZ2PDU2A6ZVJRNEET4QZYYRWNSJTNXYGPU54E2DAY3ESJT`](https://stellar.expert/explorer/testnet/contract/CB2LYIWPVNEZ2PDU2A6ZVJRNEET4QZYYRWNSJTNXYGPU54E2DAY3ESJT).
-
-## What it costs
-
-An award is the heaviest call: the contract does the curve arithmetic for a Groth16 proof with 15 public inputs. With eight bids it takes about 51 million instructions, of the 400 million that one transaction may use. Making the proof takes the relay about a second.
+The hosts that miss and cheat are part of the test, which is why they bid next to nothing.

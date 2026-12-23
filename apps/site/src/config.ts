@@ -4,7 +4,7 @@ const env = import.meta.env as Record<string, string | undefined>
 export const NAME = 'Compute market'
 
 /** The market contract. Everything the site shows comes from it. By default the one of the run in docs/testnet.md. */
-export const MARKET = env.VITE_MARKET_CONTRACT ?? 'CDT7SNOKUVBFPYQN2SWZGOYM4J2UEE52ZVMIEDDBDE22JN4JGNKPUWT4'
+export const MARKET = env.VITE_MARKET_CONTRACT ?? 'CB4KRHQFXSBDMSRSADKOUZDJPNR6S5PKTMC6MFEXK5FT7G4Q7GN3YJJD'
 
 /**
  * The operator's server, for paying over x402. Without one the site sends its own transactions.

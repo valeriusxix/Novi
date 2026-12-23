@@ -7,7 +7,7 @@ A private market for compute on Stellar. You post a job without showing your bud
 - **Money in escrow, deposits at stake.** The client's money is locked when it posts. A host that misses its own deadline loses its deposit and its standing, and the next best bid takes over.
 - **Agents on both sides.** Jobs and bids can be paid for over [x402](https://www.x402.org): one HTTP request, whose payment goes straight into the contract. An MCP server gives an agent the whole market.
 
-![A job in the market. Dark moons on a ring are sealed bids, and the winner's moon is lit as far as the job has come](docs/market.png)
+![The front page: the latest job as a ring of moons. Four are dark, the sealed bids that did not win, and the winner in the middle is lit](docs/market.png)
 
 A dark moon is a sealed bid. The winner's moon waxes as the job goes on: at work, delivered, paid. The others stay dark for good.
 
