@@ -4,6 +4,8 @@
 
 ## The run of 23 December 2026
 
+This was before the [second security review](security-review.md), with the contract as it was then. Since that, posting has a price, a new host puts up a bond, and there are two more jobs in the run.
+
 The market: [`CCA7WNUBLLXLC5DOG6DNU5ZE73WL5XNYP23DTSEAE2GJTY5WGLNBUH43`](https://stellar.expert/explorer/testnet/contract/CCA7WNUBLLXLC5DOG6DNU5ZE73WL5XNYP23DTSEAE2GJTY5WGLNBUH43)
 
 **An agent gets its money through the private pool,** so nothing on chain links its owner's wallet to the account that posts job 6.

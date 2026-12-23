@@ -379,6 +379,12 @@ export class KeyCaller implements Caller {
     return this.inTurn(() => invoke(server, this.key, contractId, fn, args, { maxFee: MAX_OWN_FEE }))
   }
 
+  /** Send a call that this account has signed already. It is the same call as when somebody else sends it, so only one of the two can take effect. */
+  sendSigned(server: rpc.Server, contractId: string, call: SignedCall): Promise<SentTx> {
+    if (signerOfCall(call) !== this.address) return Promise.reject(new TxRejectedError('the call must be signed by the account that sends it'))
+    return this.inTurn(() => sendOp(server, this.key, signedOp(contractId, call), { maxFee: MAX_OWN_FEE }))
+  }
+
   /** Pay for the time that a contract and its code stay on chain, if that is running out (see `keepContract`). */
   keep(server: rpc.Server, contractId: string): Promise<SentTx | undefined> {
     return this.inTurn(() => keepContract(server, this.key, contractId))
@@ -457,9 +463,14 @@ export async function sendSignedCall(server: rpc.Server, payer: Keypair, contrac
   const auth = call.auth.map((e) => xdr.SorobanAuthorizationEntry.fromXdr(e, 'base64'))
   const ours = new Set([payer.publicKey(), ...(opts.ours ?? [])])
   if (auth.length === 0 || auth.some((e) => ours.has(signerOf(e) ?? payer.publicKey()))) throw new TxRejectedError('the call must be signed by the account it is for')
+  return sendOp(server, payer, signedOp(contractId, call), opts)
+}
+
+function signedOp(contractId: string, call: SignedCall): xdr.Operation {
+  const auth = call.auth.map((e) => xdr.SorobanAuthorizationEntry.fromXdr(e, 'base64'))
   const args = call.args.map((a) => xdr.ScVal.fromXdr(a, 'base64'))
   const func = xdr.HostFunction.hostFunctionTypeInvokeContract(new xdr.InvokeContractArgs({ contractAddress: new Address(contractId).toScAddress(), functionName: call.fn, args }))
-  return sendOp(server, payer, Operation.invokeHostFunction({ func, auth }), opts)
+  return Operation.invokeHostFunction({ func, auth })
 }
 
 function isCall(f: xdr.SorobanAuthorizedFunction, contractId: string, fn: string, args: xdr.ScVal[]): boolean {
@@ -516,13 +527,13 @@ export class SponsoredCaller implements Caller {
   constructor(
     readonly key: Keypair,
     /** Takes a signed call and answers with what became of it. */
-    private readonly pass: (call: SignedCall) => Promise<SentTx>,
+    private readonly pass: (call: SignedCall, server: rpc.Server, contractId: string) => Promise<SentTx>,
   ) {
     this.address = key.publicKey()
   }
 
   async call(server: rpc.Server, contractId: string, call: Call): Promise<SentTx> {
-    const sent = await this.pass(await signCall(server, this.key, contractId, call))
+    const sent = await this.pass(await signCall(server, this.key, contractId, call), server, contractId)
     readFrom(server, sent.ledger)
     return sent
   }

@@ -7,8 +7,9 @@ import { ago, countdown, span, standing } from './words.ts'
 
 const job = (part: Partial<Job>): Job => ({
   id: 3, state: 'open', client: 'G', openedAt: 1000, round: 5n, deposit: 10n, escrow: 100n,
-  terms: { kind: 'primes', summary: '', details: new Uint8Array(32), replyKey: new Uint8Array(32), lock: 100n, budget: new Uint8Array(32), weights: { price: 50, rating: 30, time: 20 }, closesAt: 1100, maxTime: 600, reviewTime: 600, fallback: true },
-  bids: [0, 1, 2].map((hostId) => ({ hostId, rating: 500, commitment: new Uint8Array(32), standby: true, unreadable: false, tried: false })), ...part,
+  terms: { kind: 'primes', summary: '', details: new Uint8Array(32), replyKey: new Uint8Array(32), lock: 100n, budget: new Uint8Array(32), weights: { price: 50, rating: 30, time: 20 }, closesAt: 1100, maxTime: 600, reviewTime: 600, fallback: true, minRating: 0 },
+  judge: 'G', judgeKey: new Uint8Array(32),
+  bids: [0, 1, 2].map((hostId) => ({ hostId, rating: 500, commitment: new Uint8Array(32), standby: true, unreadable: false, tried: false, claims: false })), ...part,
 })
 const winner = { slot: 2, hostId: 2, price: 5n, time: 60 }
 

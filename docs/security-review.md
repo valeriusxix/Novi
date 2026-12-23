@@ -1,4 +1,30 @@
-# Security review of December 2026
+# Security reviews
+
+## The second review, December 2026
+
+A second review, of the code at commit `06deb4a`, found 13 more flaws: one serious, four of medium weight and eight small ones. Again none of them let anybody take money out of escrow. All 13 are fixed in the code. For two of them, 10 and 11, the owner of the repository also has something to do, and 4 is made costly and not impossible.
+
+Each has tests, but for 10, which is a setting on GitHub. To see that they notice, 28 of the changes were undone in a copy, one at a time, and a test failed each time. `npm run local` also plays through 1 and 6 with the real contract, and pays the bond of 4 and the price of 5.
+
+| | What was wrong | What is different now | Tests |
+|---|---|---|---|
+| 1 | A winner could hand a job back for free, so anybody could win jobs just to read them, and hold up their clients | It costs half the deposit, a strike, and a mark in the rating. A host that was not handed the job that was posted shows that to the judge, and has it all back. The operator calls a job off that is not what it says, before any host is stuck with it | `test.rs`: `handing_a_job_back_costs_half_the_deposit_and_a_strike`, `three_jobs_handed_back_suspend_a_host`, `a_host_that_was_not_handed_the_job_has_everything_back`; `judge.test.ts`: *a host that hands a job back*; `award.test.ts`: *more work than it said*; the *back* and *lying* jobs of `scripts/e2e.ts` |
+| 2 | An honest host lost its deposit if it wrote its result as text ("168"), because the judge compared letter by letter | The judge goes by what a result says. The SDK puts it into the right form, and refuses what can be no result before it is sent | `work.test.ts`: *results that count however they are written*; `judge.test.ts`: *goes by what a result says*; `sdk.test.ts`: *in the form that the judge compares* |
+| 3 | A client that lost its copy of a job, or never heard that its posting had worked, could not reject a result | The job in the market opens for its client too. The SDK asks the market which job came of a posting, whatever the operator says and also if there is no answer | `work.test.ts`: *let a client read its own job again*; `sdk.test.ts`: *a posting whose answer gets lost*, *needs no copy of the job* |
+| 4 | A host with a bad record could start over for free, with a better rating than it had | A new host starts at 300 out of 1,000 and puts up a bond, which comes back after three good jobs. A client can ask for a rating. **Made costly, not impossible:** who pays another bond has another name | `test.rs`: `a_new_name_costs_a_bond_and_starts_low`, `a_client_can_ask_for_a_record` |
+| 5 | A flood of small jobs could keep the operator from awarding the others in time | Posting has a price that does not come back. The operator takes awards first, and goes by the money in a job and by how long it has waited in turn. It says so when its accounts run low | `test.rs`: `posting_has_a_price_that_does_not_come_back`; `keeper.test.ts`: *is not held up by a flood of small jobs*; `ledger.test.ts` |
+| 6 | If the operator's answer got lost, the same job could be posted and paid for twice | The contract takes each job once. When an account has to send a call itself, it sends the one that it had signed for the operator, of which only one can count | `test.rs`: `the_same_job_is_not_posted_twice`; `sdk.test.ts`: *happen once* |
+| 7 | A long job left no room for a complaint in the 8 KB that the market passes on, so its client could not reject the result | There is a limit in bytes for a job, a reason and a result, and together they always fit. The contract has the one for the job too | `work.test.ts`: *always have room for a complaint*; `test.rs`: `papers_are_passed_on_and_not_too_long` |
+| 8 | The contract let the operator award a job after its time was up | It does not | `test.rs`: `a_job_cannot_be_awarded_late` |
+| 9 | With long terms, what a job needs could be gone from the chain before its last host was through | It is kept for as long as the job can go on, and longer when the next best bid takes over | `test.rs`: `what_a_job_needs_is_kept_until_its_last_host_is_through` |
+| 10 | Any workflow on any branch could use the token that replaces the keys of the live market | The `Go live` workflow runs on `main` only, and takes the token from an environment of its own. **For the owner:** that environment has to be made, with a required reviewer, and the token moved into it. `main` should be protected | |
+| 11 | The admin could hand a dispute that was going on to a judge of its choosing, and one typo could leave the market without an admin | A job keeps the judge it was posted with. A judge can be dismissed, and then nobody decides. A new admin has to accept. **For the owner:** call `accept_admin` after each `Go live`, and use an account with several signatures before there is real money | `test.rs`: `a_dispute_is_decided_by_the_judge_the_job_was_posted_with`, `a_dismissed_judge_decides_nothing`, `a_new_admin_has_to_accept_first`; `judge.test.ts`: *leaves the jobs of another judge alone* |
+| 12 | What the operator had spent on fees in a day was forgotten with every restart | It looks that up in the history of its accounts. Until it knows, it only pays for what cannot wait, and out of a fifth of the budget | `sponsor.test.ts`: *go on with the budget of the day after a restart*; `ledger.test.ts` |
+| 13 | What a client locked gave its budget away to within a factor of two | Chance decides between two round sums, so that the budget can be anything from about a fifth of the lock to five sixths | `sdk.test.ts`: *locks the same sum for budgets that are far apart* |
+
+The contract has changed with this, so none of it holds for a market that was made before. A market cannot be updated: a new one has to be made (`Go live`), and the site pointed at it.
+
+## The first review, December 2026
 
 A review of the code at commit `e0e10d1` found 15 flaws, four of them serious. None of them let anybody take money out of escrow. Eleven are fixed, and four are closed in part: 3, 7, 14 and 15. This is what became of each.
 
@@ -15,7 +41,7 @@ Every finding was checked twice. **First** with 24 tests for findings 1 to 14, a
 | 7 | The operator could leave out any bid, and nothing checked its reason | The reason is on chain. The host agent, the MCP server and the site check it by themselves, and the host agent stops bidding when it is a lie. **Not closed:** the contract cannot check it, so it shows the lie and does not prevent it. That takes a deposit of the operator's | `agent.test.ts`: *leaves a market whose operator lies*; `sdk.test.ts`: *can check whether* |
 | 8 | A host could win a job that it could not deliver, and the client got half its deposit | No bid goes out for such a job. A lost deposit goes to nobody | `sdk.test.ts`: *nobody could deliver*; `test.rs`: `nobody_stands_by_so_the_client_has_its_money_back` |
 | 9 | The host agent put up any deposit a client asked for | 5 XLM at most, and ten times its price, unless its owner says otherwise | `agent.test.ts`: *too much of a deposit* |
-| 10 | One secret did everything, and could not be replaced | The operator, its sealing, the fees, the judge and its sealing have a key each, in three programs that run apart. The admin's key is on no server. Replacing anyone shows on chain, and clients notice within a minute | `settings.test.ts`; `market.test.ts`: *is read again after a while*; `test.rs`: `the_admin_can_replace_the_operator_and_the_judge`, `the_admin_can_be_replaced_too` |
+| 10 | One secret did everything, and could not be replaced | The operator, its sealing, the fees, the judge and its sealing have a key each, in three programs that run apart. The admin's key is on no server. Replacing anyone shows on chain, and clients notice within a minute | `settings.test.ts`; `market.test.ts`: *is read again after a while*; `test.rs`: `the_admin_can_replace_the_operator_and_the_judge`, `a_new_admin_has_to_accept_first` |
 | 11 | The docs had people run a name on npm that was not ours | They give the path in this repository, and say why. The name is still free, and only the owner of this repository can reserve it | |
 | 12 | An agent's spending limit started over with every restart, and its tools said too little | The total is kept on disk. What strangers wrote and what cannot be undone is marked as such, and the owner can be asked before each step that costs money | `mcp.test.ts`; the *agents* job of `scripts/e2e.ts` |
 | 13 | An x402 payment could be taken for nothing, or get stuck | The payment and what it is for are one transaction | `test.rs`: `a_payment_and_what_it_is_for_happen_together_or_not_at_all`; `desk.test.ts`: *takes no money for a job that the market refuses* |
@@ -24,7 +50,7 @@ Every finding was checked twice. **First** with 24 tests for findings 1 to 14, a
 
 The host agent had the same flaw as the judge in 2: after a restart it could forget a job it had won. It now finds it (`agent.test.ts`: *finds a job that it won before a restart*).
 
-## Found by the second look
+### Found by the second look
 
 - Posting a job also paid for keeping the contract's code on chain. That is only due now and then, but whoever posted on that day paid some 26 XLM. Now the operator sees to it.
 - The site's check of a left-out bid never got an answer in a browser.

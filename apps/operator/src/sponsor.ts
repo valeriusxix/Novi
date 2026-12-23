@@ -14,12 +14,20 @@ export const sponsorsOf = (secret: Keypair, n: number): Keypair[] =>
 /** What sending one call may cost at most, in stroops. */
 export const MAX_FEE = 20_000_000
 
+const today = () => Math.floor(Date.now() / 86_400_000)
+
 export interface SponsorsOptions {
   accounts: Keypair[]
   /** The most to spend on fees in a day, in stroops. */
   feesPerDay: number
   /** Calls that may wait for each account. Default 3, so about three ledgers. */
   waitingEach?: number
+  /**
+   * Finds out what they have spent since midnight (UTC), for a program that was
+   * started in the middle of the day. Until that is known (see `learn`), only
+   * what cannot wait is paid for, and out of the last fifth of the budget.
+   */
+  spentBefore?: () => Promise<number>
 }
 
 /**
@@ -34,11 +42,26 @@ export interface SponsorsOptions {
 export class Sponsors {
   private readonly free: Keypair[]
   private readonly line: { urgent: ((k: Keypair) => void)[]; other: ((k: Keypair) => void)[] } = { urgent: [], other: [] }
-  private day = 0
+  private day = today()
   private spent = 0
+  /** Whether `spent` is all of it, also from before this program was started. */
+  private known: boolean
 
   constructor(private readonly opts: SponsorsOptions) {
     this.free = [...opts.accounts]
+    this.known = !opts.spentBefore
+  }
+
+  /** Find out what was spent before. Throws if that cannot be found out now. */
+  async learn(): Promise<void> {
+    if (this.known || !this.opts.spentBefore) return
+    const day = today()
+    const before = await this.opts.spentBefore()
+    // On a new day there is nothing to know.
+    if (this.known || day !== today()) return
+    // What was sent in the meantime may be in both. Better to count it twice than not at all.
+    this.spent += before
+    this.known = true
   }
 
   get addresses(): string[] {
@@ -47,14 +70,16 @@ export class Sponsors {
 
   /** Stroops spent on fees since midnight (UTC). */
   spentToday(): number {
-    const day = Math.floor(Date.now() / 86_400_000)
-    if (day !== this.day) [this.day, this.spent] = [day, 0]
+    const day = today()
+    if (day !== this.day) [this.day, this.spent, this.known] = [day, 0, true]
     return this.spent
   }
 
   async send(urgent: boolean, work: (payer: Keypair) => Promise<SentTx>): Promise<SentTx> {
     const { feesPerDay } = this.opts
-    if (this.spentToday() >= (urgent ? feesPerDay : feesPerDay * 0.8)) throw new RequestError(503, 'the fees for today are used up. Send the call from an account of your own')
+    const spent = this.spentToday()
+    if (!this.known && !urgent) throw new RequestError(503, 'the operator has just started and does not know yet what it spent on fees today. Try again in a moment, or send the call from an account of your own')
+    if (spent >= feesPerDay * (!this.known ? 0.2 : urgent ? 1 : 0.8)) throw new RequestError(503, 'the fees for today are used up. Send the call from an account of your own')
     const payer = await this.take(urgent)
     try {
       const sent = await work(payer)

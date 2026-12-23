@@ -8,8 +8,9 @@ export interface Note {
 }
 
 /**
- * What this agent has to remember of the jobs it put out: the full job, which
- * nobody else could show to the judge, and the budget.
+ * What this agent remembers of the jobs it put out: the budget, and the full
+ * job. A complaint needs that one. If this file gets lost, it can still be read
+ * from the market, for as long as the job goes on.
  */
 export class JobBook {
   private notes: Record<number, Note>

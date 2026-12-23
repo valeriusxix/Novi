@@ -168,5 +168,7 @@ describe('a host that runs by itself', () => {
     await win(id, { ...full, work: { kind: 'hash', input: '', rounds: 2_000_000_000 } })
     await a.look()
     await vi.waitFor(() => expect(market.calls.at(-1)).toBe('hand_back'))
+    // It costs half the deposit now, so it asks the judge for that.
+    expect(await market.claim(id, 0)).toBeDefined()
   })
 })

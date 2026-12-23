@@ -2,11 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { best, rawScore, score } from './score.ts'
 import { sealKeyFrom } from './seal.ts'
 import { openLetter, sealLetter } from './letter.ts'
-import { canonical, detailsHash, openComplaint, openHandover, openJob, openResult, sealComplaint, sealHandover, sealJob, sealResult, workProblem, type FullJob } from './work.ts'
+import { asResult, canonical, detailsHash, MAX_JOB, MAX_PAPER, openComplaint, openHandover, openJob, openOwnJob, openResult, REASON_BYTES, RESULT_BYTES, sealComplaint, sealHandover, sealJob, sealResult, WORK_LIMITS, workProblem, type FullJob, type Work } from './work.ts'
 
 const key = (n: number) => sealKeyFrom(new Uint8Array(32).fill(n))
 const [operator, host, client, judge] = [1, 2, 3, 4].map(key)
 const tag = new Uint8Array(32).fill(7)
+const [mine, other] = [5, 6].map((n) => new Uint8Array(32).fill(n))
 const job: FullJob = { work: { kind: 'custom', text: 'Render the attached scene' }, salt: 'ab'.repeat(32) }
 
 describe('letters', () => {
@@ -25,7 +26,7 @@ describe('letters', () => {
   })
 
   it('carry a job from client to operator to winner, and its result back', () => {
-    const toOperator = sealJob(job, 'GCLIENT', operator.publicKey)
+    const toOperator = sealJob(job, 'GCLIENT', operator.publicKey, mine)
     expect(openJob(toOperator, 'GCLIENT', detailsHash(job), operator)).toEqual(job)
     // Copied into somebody else's job it does not open.
     expect(openJob(toOperator, 'GOTHER', detailsHash(job), operator)).toBeUndefined()
@@ -49,9 +50,41 @@ describe('letters', () => {
     expect(letter('{')).toBeUndefined()
   })
 
+  it('let a client read its own job again, and nobody else', () => {
+    const letter = sealJob(job, 'GCLIENT', operator.publicKey, mine)
+    const read = (secret: Uint8Array, details = detailsHash(job), who = 'GCLIENT') => openOwnJob(letter, who, details, operator.publicKey, secret)
+    expect(read(mine)).toEqual(job)
+    expect(read(other)).toBeUndefined()
+    expect(read(mine, new Uint8Array(32))).toBeUndefined()
+    expect(read(mine, detailsHash(job), 'GOTHER')).toBeUndefined()
+    // No two jobs share a key, or one of them would give the other away.
+    const next = { ...job, salt: 'cd'.repeat(32) }
+    expect(sealJob(next, 'GCLIENT', operator.publicKey, mine).slice(0, 32)).not.toEqual(letter.slice(0, 32))
+  })
+
+  it('always have room for a complaint, however long the job is, and say so if not', () => {
+    // What takes the most room for its length: quotes and control characters, and letters that are not in ASCII.
+    for (const c of ['x', '"', '\u0001', 'é', '月', '🌘']) {
+      const size = (n: number) => ({ kind: 'custom', text: c.repeat(n) }) as Work
+      let n = 1
+      while (n * c.length < WORK_LIMITS.textMax && workProblem(size(n + 1)) === null) n++
+      const full = { work: size(n), salt: job.salt }
+      expect(sealJob(full, 'G'.repeat(56), operator.publicKey, mine).length, c).toBeLessThanOrEqual(MAX_JOB)
+      expect(sealHandover(full, tag, host.publicKey).length).toBeLessThanOrEqual(MAX_PAPER)
+      const complaint = { reason: 'x'.repeat(REASON_BYTES - 2), job: full, replySecret: 'f'.repeat(64) }
+      const letter = sealComplaint(complaint, tag, judge.publicKey)
+      expect(letter.length).toBeLessThanOrEqual(MAX_PAPER)
+      expect(openComplaint(letter, tag, judge)).toEqual(complaint)
+    }
+    expect(workProblem({ kind: 'custom', text: '月'.repeat(2000) })).toMatch(/bytes/)
+    expect(() => sealComplaint({ reason: '月'.repeat(1001), job, replySecret: '1' }, tag, judge.publicKey)).toThrow(/room for 3000/)
+    expect(sealResult('x'.repeat(RESULT_BYTES - 2), tag, client.publicKey)).toHaveLength(MAX_PAPER)
+    expect(() => sealResult('x'.repeat(RESULT_BYTES - 1), tag, client.publicKey)).toThrow(/behind a link/)
+  })
+
   it('a job that makes no sense does not open', () => {
     const bad = { ...job, work: { kind: 'primes', n: 1 } } as FullJob
-    expect(openJob(sealJob(bad, 'G', operator.publicKey), 'G', detailsHash(bad), operator)).toBeUndefined()
+    expect(openJob(sealJob(bad, 'G', operator.publicKey, mine), 'G', detailsHash(bad), operator)).toBeUndefined()
   })
 })
 
@@ -62,6 +95,22 @@ describe('the work', () => {
     for (const bad of [null, 5, {}, { kind: 'dance' }, { kind: 'primes', n: 1.5 }, { kind: 'primes', n: 1e12 }, { kind: 'hash', input: 5, rounds: 1 }, { kind: 'custom', text: '' }, { kind: 'custom', text: 'x'.repeat(5000) }]) {
       expect(workProblem(bad)).toEqual(expect.any(String))
     }
+  })
+
+  it('has results that count however they are written, and nothing else counts as one', () => {
+    const digest = 'ab'.repeat(32)
+    const [primes, hash, generate, custom]: Work[] = [{ kind: 'primes', n: 1000 }, { kind: 'hash', input: '', rounds: 2 }, { kind: 'generate', prompt: 'x', maxTokens: 1 }, { kind: 'custom', text: 'x' }]
+    for (const said of [168, '168', ' 168 ', { primes: 168 }, { n: 1000, primes: 168 }, '{"n":1000,"primes":168}']) expect(asResult(primes, said)).toEqual({ n: 1000, primes: 168 })
+    for (const said of ['about 168', '', -1, 1.5, '1e400', null, undefined, [], { n: 5, primes: 3 }, { primes: '168' }]) expect(asResult(primes, said), JSON.stringify(said)).toBeUndefined()
+    for (const said of [digest, digest.toUpperCase(), ` ${digest}\n`, { digest }, { rounds: 2, digest }]) expect(asResult(hash, said)).toEqual({ rounds: 2, digest })
+    expect(asResult(hash, '1'.repeat(64))).toEqual({ rounds: 2, digest: '1'.repeat(64) })
+    for (const said of ['ab', 5, { rounds: 3, digest }, `${digest}0`]) expect(asResult(hash, said)).toBeUndefined()
+    expect(asResult(generate, 'The Moon')).toEqual({ text: 'The Moon' })
+    expect(asResult(generate, { model: 'm', text: '' })).toEqual({ model: 'm', text: '' })
+    expect(asResult(generate, ' ')).toBeUndefined()
+    expect(asResult(custom, 'Titan')).toBe('Titan')
+    expect(asResult(custom, [1, 2])).toEqual([1, 2])
+    for (const said of ['', '  ', null, undefined]) expect(asResult(custom, said)).toBeUndefined()
   })
 
   it('has one hash however it is written, and another one with another salt', () => {

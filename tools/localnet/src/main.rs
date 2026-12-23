@@ -77,6 +77,8 @@ fn serve(mut request: tiny_http::Request, net: &Mutex<Network>) {
             Ok(v) => (200, v),
             Err(e) => (400, json!({ "detail": e })),
         },
+        // What Horizon says of an account that it knows nothing about. There is no history here to look things up in.
+        (Method::Get, url) if url.starts_with("/accounts/") => (404, json!({ "status": 404 })),
         (Method::Post, _) => {
             let call: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let answer = net.lock().unwrap().call(call["method"].as_str().unwrap_or(""), &call["params"]);

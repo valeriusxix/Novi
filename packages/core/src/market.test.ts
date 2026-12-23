@@ -44,7 +44,7 @@ describe('watching the jobs of a market', () => {
   let market: FakeMarket
   const post = async () => {
     const id = await market.jobCount()
-    const terms = { lock: 100n, closes_at: 0n, max_time: 1, review_time: 1, weights: { price: 100, rating: 0, time: 0 }, kind: 'primes', summary: '', details: new Uint8Array(32), reply_key: new Uint8Array(32), budget: new Uint8Array(32), fallback: true }
+    const terms = { lock: 100n, closes_at: 0n, max_time: 1, review_time: 1, weights: { price: 100, rating: 0, time: 0 }, kind: 'primes', summary: '', details: new Uint8Array(new Uint32Array(8).fill(id + 1).buffer), reply_key: new Uint8Array(32), budget: new Uint8Array(32), fallback: true, min_rating: 0 }
     ;(market as unknown as { keep: (fn: string, args: unknown[]) => void }).keep('post', [nobody.address, terms, new Uint8Array(1), new Uint8Array(1)])
     return id
   }
@@ -62,6 +62,19 @@ describe('watching the jobs of a market', () => {
     expect(ids(watch)).toEqual([3, 33, 63]) // an old one is looked at now and then
     await watch.look({ close: (j) => j.id === 33 }) // or each time
     expect(ids(watch)).toEqual([3, 63])
+  })
+
+  it('goes on with one that is over, for as long as it is told to', async () => {
+    let wanted = true
+    for (let i = 0; i < 30; i++) await post()
+    const watch = new JobWatch(market.contract, -1, (job) => wanted && job.id === 2)
+    for (let i = 0; i < 30; i++) market.set(i, 'missed')
+    await watch.look()
+    await watch.look()
+    expect(ids(watch)).toEqual([2])
+    wanted = false
+    await watch.look()
+    expect(ids(watch)).toEqual([])
   })
 
   it('misses none that came in one rush, and is not held up by one that cannot be read', async () => {

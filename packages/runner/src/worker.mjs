@@ -57,9 +57,19 @@ async function generate(prompt, maxTokens, model) {
   const { pipeline, env } = await import('@huggingface/transformers')
   env.allowLocalModels = false
   const gen = await pipeline('text-generation', model, { dtype: 'q8' })
-  const out = await gen(prompt, { max_new_tokens: maxTokens, do_sample: false })
+  // Without the prompt, which the client knows: with a long one the result might not fit in the market.
+  const out = await gen(prompt, { max_new_tokens: maxTokens, do_sample: false, return_full_text: false })
   const text = Array.isArray(out) ? out[0].generated_text : String(out)
-  return { model, text: typeof text === 'string' ? text : JSON.stringify(text) }
+  return { model, text: fitting(typeof text === 'string' ? text : JSON.stringify(text)) }
+}
+
+/** The most text that goes into a result: the market passes on about 8 KB. */
+const TEXT_BYTES = 7500
+
+function fitting(text) {
+  let end = text.length
+  while (Buffer.byteLength(JSON.stringify(text.slice(0, end))) > TEXT_BYTES) end = Math.floor(end * 0.95)
+  return text.slice(0, end)
 }
 
 process.once('disconnect', () => process.exit(1)) // the parent is gone, so nobody is waiting

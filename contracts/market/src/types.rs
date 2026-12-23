@@ -1,5 +1,5 @@
 //! What the market stores, and the ways it can refuse a call.
-use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Symbol, Vec};
+use soroban_sdk::{contracterror, contracttype, Address, Bytes, BytesN, String, Symbol, Vec};
 
 /// Numbered from 100, because the token has errors up to 13 of its own and a call can fail with either.
 #[contracterror]
@@ -15,6 +15,8 @@ pub enum Error {
     AccountInUse = 111,
     LabelTooLong = 112,
     Suspended = 113,
+    /// The client takes no bids from hosts that are rated this low.
+    RatingTooLow = 114,
 
     JobNotFound = 120,
     InvalidTerms = 121,
@@ -24,6 +26,8 @@ pub enum Error {
     AlreadyBid = 125,
     InvalidBid = 126,
     OwnJob = 127,
+    /// This client has posted the very same job already.
+    AlreadyPosted = 128,
 
     WrongState = 130,
     InvalidOutcome = 131,
@@ -33,6 +37,12 @@ pub enum Error {
     TooLate = 135,
     InvalidStars = 136,
     TooLong = 137,
+    /// The host has not asked for its money back, or has its answer.
+    NoClaim = 138,
+    /// The admin has dismissed this judge, so it decides nothing any more.
+    JudgeDismissed = 139,
+    /// Nobody has been named as the next admin.
+    NoNextAdmin = 140,
 }
 
 /// What the market is set up with.
@@ -58,8 +68,15 @@ pub struct Config {
     pub fee_bps: u32,
     /// A job of this price counts in full towards a host's rating, and a smaller one for less.
     pub rating_unit: i128,
-    /// The least a job locks. Every job takes the operator's time, and may take the judge's.
+    /// The least a job locks.
     pub min_lock: i128,
+    /// What posting a job costs. It goes to the operator, whose time every job
+    /// takes, and does not come back whatever becomes of the job: or anyone
+    /// could keep the operator busy for nothing.
+    pub post_fee: i128,
+    /// What a host puts up to join, and has back once it has done good work.
+    /// It is what a new name costs somebody who has spoilt the old one.
+    pub host_bond: i128,
     /// The public random beacon (drand) whose rounds open the seals: the time of its first round, and seconds between rounds.
     pub beacon_genesis: u64,
     pub beacon_period: u64,
@@ -83,6 +100,8 @@ pub struct Host {
     pub balance: i128,
     /// Money that is locked as deposits.
     pub locked: i128,
+    /// What it put up to join. Added to its balance after `BOND_JOBS` jobs, if it is in good standing then.
+    pub bond: i128,
     /// Out of 1000.
     pub rating: u32,
     /// What the rating is made of: stars times 200, and how much each counted.
@@ -95,7 +114,7 @@ pub struct Host {
     pub done: u32,
     /// Jobs it won and did not deliver in time, or whose result the judge turned down.
     pub missed: u32,
-    /// Jobs it gave back right after winning.
+    /// Jobs it gave back right after winning, but for those that were not its fault.
     pub handed_back: u32,
     pub earned: i128,
 }
@@ -121,8 +140,9 @@ pub struct Terms {
     pub details: BytesN<32>,
     /// Results are sealed for this key (ristretto255).
     pub reply_key: BytesN<32>,
-    /// What the client puts in escrow. Everybody can see it, so it should be a
-    /// round number above the budget. What the winner does not cost goes back.
+    /// What the client puts in escrow, the price of posting included. Everybody
+    /// can see it, so it should be a round number above the budget. What the
+    /// winner does not cost goes back.
     pub lock: i128,
     /// Commitment to the budget, which stays sealed until bidding ends.
     pub budget: BytesN<32>,
@@ -136,6 +156,9 @@ pub struct Terms {
     pub review_time: u32,
     /// Whether the job goes to the next best bid if the winner lets it down.
     pub fallback: bool,
+    /// Hosts rated below this cannot bid. The winner gets to read the job, so a
+    /// client with something to hide can ask for more than a new host has.
+    pub min_rating: u32,
 }
 
 #[contracttype]
@@ -213,6 +236,15 @@ pub struct Job {
     pub due_at: u64,
     /// SHA-256 of the sealed result.
     pub result: Option<BytesN<32>>,
+
+    /// Who decides if the client rejects the result, and the key to seal for it.
+    /// It is the judge there was when the job was posted: both sides know it
+    /// before they agree, and the admin cannot put another in its place.
+    pub judge: Address,
+    pub judge_key: BytesN<32>,
+    /// Bids whose hosts handed the job back and say that it was not their
+    /// fault, and that the judge has not answered. One bit for each place.
+    pub claims: u32,
 }
 
 /// What the parties of a job hand each other, each sealed for whoever is to
@@ -230,6 +262,23 @@ pub enum Paper {
     Result = 2,
     /// Why the client rejected it, for the judge.
     Complaint = 3,
+}
+
+/// A host that handed a job back says that it was not its fault: what it was
+/// handed does not open, or is not the job that was posted. The judge can tell,
+/// and then what the host lost is given back.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Claim {
+    pub at: u64,
+    /// The part of the deposit that is at stake.
+    pub lost: i128,
+    /// What it counted in the host's rating.
+    pub weight: i128,
+    /// What the operator handed over. Kept here because the next winner's takes its place.
+    pub handover: Option<Bytes>,
+    /// What it takes to try to open that, sealed for the job's judge (packages/core/src/claim.ts).
+    pub sealed: Bytes,
 }
 
 /// What makes a job's tag, which its bids are bound to.
@@ -272,6 +321,10 @@ pub enum DataKey {
     JobCount,
     /// When the operator and the judge were last set.
     PeopleSince,
+    /// Who becomes the admin once it says so itself.
+    NextAdmin,
+    /// A judge that the admin has dismissed.
+    Dismissed(Address),
     /// Everything the market owes or keeps. What it has beyond this came in
     /// without a call that asked for it.
     Held,
@@ -287,6 +340,10 @@ pub enum DataKey {
     /// Why the operator left a host's bid out.
     Evidence(u32, u32),
     Paper(u32, Paper),
+    /// What a host says about a job that it handed back.
+    Claim(u32, u32),
+    /// The job that a client posted with these details.
+    Posted(Address, BytesN<32>),
     /// Money that could not be sent to this address. `collect` tries again.
     Credit(Address),
 }

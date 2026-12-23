@@ -1,7 +1,7 @@
 import {
   budgetTag,
   CLIENT,
-  detailsHash,
+  handoverProblem,
   isSealKey,
   openJob,
   openOffer,
@@ -24,15 +24,18 @@ export interface Bench {
 
 /** What the client sealed: the most it pays, and the full job. Or what is wrong with it. */
 async function openPosting(job: Job, signature: string, { market, sealKey }: Bench): Promise<{ budget: OpenedOffer; full: FullJob } | { problem: string }> {
-  const { client, terms } = job
+  const { client, terms, escrow } = job
   const [box, letter] = await Promise.all([market.sealed(job.id, CLIENT), market.paper(job.id, 'job')])
   if (!box || !letter) return { problem: 'the sealed budget or job is no longer kept' }
   const sealed = openOffer({ commitment: terms.budget, box }, { tag: budgetTag(market.id, client, terms.details), who: CLIENT, round: job.round }, sealKey, signature)
   if (!('opened' in sealed)) return { problem: 'the budget does not open' }
-  if (sealed.opened.price > terms.lock) return { problem: 'the budget is more than was locked' }
+  // What was locked, less the price of posting. After the first award this is the budget itself.
+  if (sealed.opened.price > escrow) return { problem: 'the budget is more than was locked' }
   const full = openJob(letter, client, terms.details, sealKey)
-  if (!full || !Buffer.from(detailsHash(full)).equals(Buffer.from(terms.details)) || full.work.kind !== terms.kind) return { problem: 'the job is not the one that was posted' }
-  return { budget: sealed.opened, full }
+  if (!full) return { problem: 'the sealed job does not open, or is no job' }
+  // No host is made to deal with a job that is not what it says: handing it back would cost the host.
+  const problem = handoverProblem(job, full)
+  return problem ? { problem } : { budget: sealed.opened, full }
 }
 
 /** Whether a bid takes part, by the same rule as in the contract: every bid that opens at first, and those that stand by after that. */

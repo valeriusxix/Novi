@@ -62,7 +62,7 @@ export const TESTNET = {
   passphrase: Networks.TESTNET,
   rpcUrl: serverUrl(envOr('MARKET_RPC_URL', 'https://soroban-testnet.stellar.org')),
   friendbotUrl: serverUrl(envOr('MARKET_FRIENDBOT_URL', 'https://friendbot.stellar.org')),
-  /** Only asked how long ledgers take, by the x402 library. */
+  /** Asked how long ledgers take, by the x402 library, and what the operator's accounts spent today, by the operator. */
   horizonUrl: serverUrl(envOr('MARKET_HORIZON_URL', 'https://horizon-testnet.stellar.org')),
   explorer: 'https://stellar.expert/explorer/testnet',
 }

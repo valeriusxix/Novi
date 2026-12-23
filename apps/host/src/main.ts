@@ -2,7 +2,8 @@
  * A host that bids for jobs in the market and does the ones it wins, by itself.
  *
  *   MARKET_HOST_SECRET    the host's account (S...). It signs bids and results, puts up the
- *                         deposits, pays its own fees and is paid, so it needs some XLM.
+ *                         deposits, pays its own fees and is paid, so it needs some XLM. To join, it
+ *                         also puts up the market's bond, which it has back after its first good jobs.
  *   MARKET_CONTRACT       the market contract (C...)
  *   MARKET_HOST_NAME      name to join the market with, the first time (default "Host")
  *   MARKET_HOST_HARDWARE  what it runs on, for all to see (default "Unknown")

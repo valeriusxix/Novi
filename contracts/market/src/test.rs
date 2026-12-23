@@ -24,6 +24,8 @@ const DEPOSIT: i128 = LOCK / 10;
 const BUDGET: u64 = 8_000;
 const UNIT: i128 = 1_000;
 const MIN_LOCK: i128 = 5_000;
+const POST_FEE: i128 = 100;
+const BOND: i128 = 300;
 
 struct Setup<'a> {
     env: Env,
@@ -56,6 +58,8 @@ fn setup<'a>(hosts: u32) -> Setup<'a> {
         fee_bps: 100,
         rating_unit: UNIT,
         min_lock: MIN_LOCK,
+        post_fee: POST_FEE,
+        host_bond: BOND,
         beacon_genesis: GENESIS,
         beacon_period: 3,
     };
@@ -129,7 +133,9 @@ impl Setup<'_> {
             max_time: 1_000,
             review_time: 600,
             fallback: true,
+            min_rating: 0,
         };
+        t.details.set(0, self.market.job_count() as u8 + 1); // salted, so no two jobs have the same
         t.budget = BytesN::from_array(&self.env, &fr_to_be(sealed_terms(BUDGET, &t).budget_commitment()));
         t
     }
@@ -214,20 +220,21 @@ impl Setup<'_> {
         self.market.job(&job).state
     }
 
-    /// How much more somebody has than at the start.
+    /// How much more somebody has than at the start, what the client paid for posting aside.
     fn gained(&self, who: &Address) -> i128 {
-        self.token.balance(who) - PURSE
+        let posting = if *who == self.client { POST_FEE * self.market.job_count() as i128 } else { 0 };
+        self.token.balance(who) - PURSE + posting
     }
 
     /// What a host has gained, with its money in the market.
     fn host_gained(&self, id: u32) -> i128 {
         let h = self.market.host(&id);
-        self.gained(&h.account) + h.balance + h.locked
+        self.gained(&h.account) + h.balance + h.locked + h.bond
     }
 
     /// Every coin in the contract is somebody's, or nobody's for good.
     fn books_balance(&self) {
-        let hosts: i128 = (0..self.market.host_count()).map(|id| self.market.host(&id)).map(|h| h.balance + h.locked).sum();
+        let hosts: i128 = (0..self.market.host_count()).map(|id| self.market.host(&id)).map(|h| h.balance + h.locked + h.bond).sum();
         let jobs: i128 = (0..self.market.job_count())
             .map(|id| self.market.job(&id))
             .map(|j| j.escrow + if j.state == State::Disputed { j.deposit } else { 0 })
@@ -244,16 +251,16 @@ impl Setup<'_> {
 fn from_a_post_to_a_paid_host() {
     let s = setup(3);
     let job = s.post();
-    assert_eq!(s.gained(&s.client), -LOCK);
+    assert_eq!(s.gained(&s.client), POST_FEE - LOCK);
     let j = s.market.job(&job);
-    assert_eq!((j.state, j.deposit, j.escrow, j.budget, j.terms.closes_at), (State::Open, DEPOSIT, LOCK, 0, START + 60));
+    assert_eq!((j.state, j.deposit, j.escrow, j.budget, j.terms.closes_at), (State::Open, DEPOSIT, LOCK - POST_FEE, 0, START + 60));
 
     // Host 1 is a little dearer than host 0 but much faster. Host 2 is over the budget.
     let offers = [(4_000, 900), (4_500, 100), (8_001, 10)];
     for (id, (price, time)) in offers.iter().enumerate() {
         s.bid(job, id as u32, *price, *time, id == 0);
     }
-    assert_eq!(s.gained(&s.accounts[1]), -DEPOSIT);
+    assert_eq!(s.gained(&s.accounts[1]), -BOND - DEPOSIT);
     assert_eq!(s.market.host(&1).locked, DEPOSIT);
     s.books_balance();
 
@@ -277,14 +284,14 @@ fn from_a_post_to_a_paid_host() {
     assert_eq!(s.state(job), State::Paid);
     let h = s.market.host(&1);
     assert_eq!((h.won, h.done, h.missed, h.earned, h.locked, h.balance), (1, 1, 0, 4_455, 0, DEPOSIT));
-    assert_eq!(h.rating, 666); // (500 * 2 + 1000) / 3
+    assert_eq!(h.rating, 533); // (300 * 2 + 1000) / 3
     assert_eq!([0, 1, 2].map(|id| s.host_gained(id)), [0, 4_455, 0]);
     assert_eq!(s.market.held().1, 45); // the fee, which nobody gets
     s.books_balance();
 
     // The deposit is still here, so the next bid takes nothing from the host's account. Or it can be taken out.
     s.market.withdraw(&1, &DEPOSIT);
-    assert_eq!(s.gained(&h.account), 4_455);
+    assert_eq!(s.gained(&h.account), 4_455 - BOND);
     refused!(s.market.try_withdraw(&1, &1), InvalidAmount);
     s.books_balance();
 }
@@ -299,7 +306,7 @@ fn a_silent_client_has_approved() {
     s.market.settle(&job);
     assert_eq!(s.state(job), State::Paid);
     assert_eq!(s.host_gained(0), 4_950);
-    assert_eq!(s.market.host(&0).rating, 500);
+    assert_eq!(s.market.host(&0).rating, 300);
     refused!(s.market.try_approve(&job, &5), WrongState);
     s.books_balance();
 }
@@ -315,7 +322,7 @@ fn a_miss_counts_in_full_however_little_the_host_asked() {
     assert_eq!(s.award(job, &[Some((1, 10))], &[]), 0);
     s.pass(11);
     s.market.expire(&job);
-    assert_eq!(s.market.host(&0).rating, 250);
+    assert_eq!(s.market.host(&0).rating, 150); // 300 * 2 / 4
     assert_eq!(s.state(job), State::Missed);
 }
 
@@ -335,7 +342,7 @@ fn a_host_that_misses_its_time_loses_its_deposit_and_the_next_one_takes_over() {
     refused!(s.market.try_deliver(&job, &s.note(3)), TooLate);
     s.market.expire(&job);
     let h = s.market.host(&0);
-    assert_eq!((h.missed, h.strikes, h.rating, h.locked, h.balance), (1, 1, 250, 0, 0));
+    assert_eq!((h.missed, h.strikes, h.rating, h.locked, h.balance), (1, 1, 150, 0, 0));
     assert_eq!(s.host_gained(0), -DEPOSIT);
     // The deposit goes to nobody. If the client had a share, it would pay to post jobs that cannot be done.
     assert_eq!(s.gained(&s.client), -(BUDGET as i128));
@@ -374,19 +381,112 @@ fn nobody_stands_by_so_the_client_has_its_money_back() {
     s.books_balance();
 }
 
+/// Whoever wins a job gets to read it. If it could then hand it back for nothing, anyone could read them all.
 #[test]
-fn a_job_can_be_handed_back_at_once_but_not_later() {
-    let s = setup(2);
-    let job = s.awarded(&[(4_000, 1_000), (6_000, 1_000)]);
+fn handing_a_job_back_costs_half_the_deposit_and_a_strike() {
+    let s = setup(3);
+    let offers = [(0, 1_000), (6_000, 1_000), (7_000, 1_000)];
+    let job = s.awarded(&offers);
+    assert!(s.market.paper(&job, &Paper::Handover).is_some());
     s.pass(100);
-    s.market.hand_back(&job);
+    s.market.hand_back(&job, &None);
+    let told = HostLetDown { job, host_id: 0, lost: DEPOSIT / 2, handed_back: true };
+    assert!(s.env.events().all().events().contains(&told.to_xdr(&s.env, &s.market.address)));
     let h = s.market.host(&0);
-    assert_eq!((h.handed_back, h.missed, h.rating, h.balance, h.locked), (1, 0, 500, DEPOSIT, 0));
-    assert_eq!(s.state(job), State::Rematch);
+    // It counts as one job without stars, however little it asked: 300 * 2 / 3.
+    assert_eq!((h.handed_back, h.missed, h.strikes, h.rating, h.balance, h.locked), (1, 0, 1, 200, DEPOSIT / 2, 0));
+    assert_eq!((s.host_gained(0), s.gained(&s.client), s.market.held().1), (-DEPOSIT / 2, -(BUDGET as i128), DEPOSIT / 2));
+    assert_eq!((s.state(job), s.market.job(&job).claims), (State::Rematch, 0));
     s.books_balance();
-    s.award(job, &[None, Some((6_000, 1_000))], &[]);
+    s.award(job, &[None, Some(offers[1]), Some(offers[2])], &[]);
     s.pass(101);
-    refused!(s.market.try_hand_back(&job), TooLate);
+    refused!(s.market.try_hand_back(&job, &None), TooLate);
+}
+
+#[test]
+fn three_jobs_handed_back_suspend_a_host() {
+    let s = setup(1);
+    for _ in 0..3 {
+        s.market.hand_back(&s.awarded(&[(0, 100)]), &None);
+    }
+    refused!(s.market.try_bid(&s.post(), &0, &s.hash(1), &s.a_box(), &true), Suspended);
+    assert_eq!((s.market.host(&0).rating, s.host_gained(0)), (120, -3 * DEPOSIT / 2)); // 300 * 2 / 5
+    s.books_balance();
+}
+
+#[test]
+fn a_host_that_was_not_handed_the_job_has_everything_back() {
+    let s = setup(2);
+    let before = s.market.host(&0);
+    let job = s.awarded(&[(4_000, 1_000), (6_000, 1_000)]);
+    s.market.hand_back(&job, &Some(s.note(5)));
+    assert_eq!((s.host_gained(0), s.market.job(&job).claims), (-DEPOSIT / 2, 1));
+    // The next award takes the place of what this host was handed, but not in its claim.
+    s.award(job, &[None, Some((6_000, 1_000))], &[]);
+    let claim = s.market.claim(&job, &0).unwrap();
+    assert_eq!((claim.handover, claim.sealed, claim.lost), (Some(s.note(2)), s.note(5), DEPOSIT / 2));
+
+    refused!(s.market.try_answer_claim(&job, &1, &true), NoClaim);
+    refused!(s.market.try_answer_claim(&job, &NOBODY, &true), NoClaim);
+    s.market.answer_claim(&job, &0, &true);
+    assert_eq!(s.env.auths()[0].0, s.judge);
+    let h = s.market.host(&0);
+    assert_eq!((h.rating, h.weight, h.strikes, h.handed_back), (before.rating, 0, 0, 0));
+    assert_eq!((s.host_gained(0), s.market.held().1, s.market.job(&job).claims), (0, 0, 0));
+    refused!(s.market.try_answer_claim(&job, &0, &true), NoClaim);
+    s.books_balance();
+
+    // The job went on in the meantime, and the judge can say no.
+    s.market.hand_back(&job, &Some(s.note(5)));
+    assert_eq!((s.state(job), s.market.job(&job).claims), (State::Missed, 2));
+    s.market.answer_claim(&job, &1, &false);
+    assert_eq!((s.host_gained(1), s.market.host(&1).strikes, s.market.job(&job).claims), (-DEPOSIT / 2, 1, 0));
+    // Or say nothing.
+    let job = s.awarded(&[(4_000, 1_000)]);
+    s.market.hand_back(&job, &Some(s.note(5)));
+    s.pass(JUDGE_WITHIN + 1);
+    refused!(s.market.try_answer_claim(&job, &0, &true), TooLate);
+    s.books_balance();
+}
+
+#[test]
+fn a_suspension_that_was_not_deserved_is_lifted() {
+    let s = setup(1);
+    let miss = || {
+        let job = s.awarded(&[(5_000, 100)]);
+        s.pass(101);
+        s.market.expire(&job);
+    };
+    // Whether it was the last of the three strikes or the first.
+    for unfair in [2, 0] {
+        let mut job = 0;
+        for i in 0..3 {
+            if i == unfair {
+                job = s.awarded(&[(5_000, 100)]);
+                s.market.hand_back(&job, &Some(s.note(5)));
+            } else {
+                miss();
+            }
+        }
+        assert!(s.market.host(&0).suspended_until > s.env.ledger().timestamp());
+        s.market.answer_claim(&job, &0, &true);
+        assert_eq!((s.market.host(&0).suspended_until, s.market.host(&0).strikes), (0, 2));
+        // Two good jobs make up for the two that it did miss.
+        s.market.approve(&s.delivered(), &5);
+        s.market.approve(&s.delivered(), &5);
+    }
+    // A strike from after the suspension has nothing to do with it.
+    miss();
+    miss();
+    let (missed, other) = (s.awarded(&[(5_000, 70)]), s.awarded(&[(5_000, 1_000)]));
+    s.pass(11);
+    s.market.expire(&missed);
+    let until = s.market.host(&0).suspended_until;
+    s.pass(1);
+    s.market.hand_back(&other, &Some(s.note(5)));
+    s.market.answer_claim(&other, &0, &true);
+    assert_eq!((s.market.host(&0).suspended_until, s.market.host(&0).strikes), (until, 0));
+    s.books_balance();
 }
 
 #[test]
@@ -415,6 +515,55 @@ fn three_misses_suspend_a_host_and_good_work_makes_up_for_one() {
     s.books_balance();
 }
 
+#[test]
+fn a_new_name_costs_a_bond_and_starts_low() {
+    let s = setup(1);
+    let good = || s.market.approve(&s.delivered(), &5);
+    assert_eq!((s.market.host(&0).bond, s.gained(&s.accounts[0])), (BOND, -BOND));
+    // Three jobs, and the bond is free, but not while there is a strike.
+    good();
+    s.market.hand_back(&s.awarded(&[(0, 100)]), &None);
+    s.market.settle(&{
+        let job = s.delivered();
+        s.pass(601);
+        job
+    });
+    s.market.settle(&{
+        let job = s.delivered();
+        s.pass(601);
+        job
+    });
+    assert_eq!((s.market.host(&0).done, s.market.host(&0).strikes, s.market.host(&0).bond), (3, 1, BOND));
+    let balance = s.market.host(&0).balance;
+    good();
+    assert_eq!((s.market.host(&0).bond, s.market.host(&0).balance), (0, balance + BOND));
+    s.books_balance();
+
+    // A new account is worth no more than one with some bad marks, and its bond is not free yet.
+    let account = Address::generate(&s.env);
+    let register = || s.market.try_register(&account, &s.hash(8), &s.text("new"), &s.text(""));
+    assert!(register().is_err()); // it has no money
+    s.give(&account, PURSE);
+    let new = s.market.host(&register().unwrap().unwrap());
+    assert_eq!((new.rating, new.bond, s.gained(&account)), (300, BOND, -BOND));
+    refused!(s.market.try_withdraw(&new.id, &1), InvalidAmount);
+    assert!(new.rating < s.market.host(&0).rating);
+    s.books_balance();
+}
+
+#[test]
+fn a_client_can_ask_for_a_record() {
+    let s = setup(2);
+    s.market.approve(&s.delivered(), &5);
+    let mut t = s.terms();
+    t.min_rating = 301;
+    let job = s.post_as(&t);
+    refused!(s.market.try_bid(&job, &1, &s.hash(1), &s.a_box(), &true), RatingTooLow);
+    s.bid(job, 0, 5_000, 100, true);
+    t.min_rating = 1_001;
+    refused!(s.market.try_post(&s.client, &t, &s.a_box(), &s.note(1)), InvalidTerms);
+}
+
 // ── Disputes ─────────────────────────────────────────────────────────────────
 
 #[test]
@@ -432,11 +581,11 @@ fn whoever_is_wrong_in_a_dispute_loses_a_deposit() {
         if host_is_right {
             assert_eq!(s.state(job), State::Paid);
             assert_eq!((s.host_gained(0), s.gained(&s.client)), (4_950, -5_000 - DEPOSIT));
-            assert_eq!((h.missed, h.rating), (0, 500));
+            assert_eq!((h.missed, h.rating), (0, 300));
         } else {
             assert_eq!(s.state(job), State::Refunded);
             assert_eq!((s.host_gained(0), s.gained(&s.client)), (-DEPOSIT, 0));
-            assert_eq!((h.missed, h.strikes, h.rating), (1, 1, 250));
+            assert_eq!((h.missed, h.strikes, h.rating), (1, 1, 150));
         }
         refused!(s.market.try_judge(&job, &true), WrongState);
         s.books_balance();
@@ -459,7 +608,7 @@ fn a_dispute_without_a_verdict_costs_both_sides() {
     let s = setup(1);
     s.market.approve(&s.delivered(), &5);
     let (host, client) = (s.host_gained(0), s.gained(&s.client));
-    assert_eq!(s.market.host(&0).rating, 666);
+    assert_eq!(s.market.host(&0).rating, 533);
 
     let job = s.delivered();
     s.market.reject(&job, &s.note(4));
@@ -474,7 +623,7 @@ fn a_dispute_without_a_verdict_costs_both_sides() {
     assert_eq!(s.gained(&s.client) - client, -5_000 - DEPOSIT / 2);
     assert_eq!(s.host_gained(0) - host, -DEPOSIT / 2);
     let h = s.market.host(&0);
-    assert_eq!((h.rating, h.missed, h.locked), (600, 0, 0)); // (500 * 2 + 1000 + 400) / 4
+    assert_eq!((h.rating, h.missed, h.locked), (500, 0, 0)); // (300 * 2 + 1000 + 400) / 4
     refused!(s.market.try_close(&job), WrongState);
     s.books_balance();
 }
@@ -547,7 +696,110 @@ fn a_job_waiting_for_its_next_host_can_be_called_off() {
     s.books_balance();
 }
 
+// ── Posting ──────────────────────────────────────────────────────────────────
+
+/// Or anyone could keep the operator busy for nothing.
+#[test]
+fn posting_has_a_price_that_does_not_come_back() {
+    let s = setup(1);
+    let paid = || PURSE - s.token.balance(&s.client);
+    s.market.cancel(&s.post());
+    assert_eq!((paid(), s.token.balance(&s.operator)), (POST_FEE, POST_FEE));
+    assert_eq!(s.state(s.awarded(&[(BUDGET + 1, 100)])), State::NoWinner);
+    assert_eq!((paid(), s.token.balance(&s.operator)), (2 * POST_FEE, 2 * POST_FEE));
+    s.books_balance();
+    // The budget has to fit in what is left.
+    let job = s.post();
+    s.bid(job, 0, 5_000, 100, true);
+    s.pass(60);
+    let award = |budget: i128| s.market.try_award(&job, &0, &5_000, &100, &(budget as u64), &s.evidence(&[]), &BytesN::from_array(&s.env, &[0; 256]), &s.note(2));
+    refused!(award(LOCK - POST_FEE + 1), OverTheLock);
+    refused!(award(LOCK - POST_FEE), ProofFailed);
+}
+
+/// Somebody who does not know whether a job was posted can send it again, and find the one that is there.
+#[test]
+fn the_same_job_is_not_posted_twice() {
+    let s = setup(0);
+    let t = s.terms();
+    assert_eq!(s.market.posted(&s.client, &t.details), None);
+    let job = s.post_as(&t);
+    refused!(s.market.try_post(&s.client, &t, &s.a_box(), &s.note(1)), AlreadyPosted);
+    assert_eq!((s.market.posted(&s.client, &t.details), s.market.job_count()), (Some(job), 1));
+    // It is the same for one client only, so nobody can get in another's way by posting first.
+    let other = Address::generate(&s.env);
+    s.give(&other, PURSE);
+    assert_eq!(s.market.posted(&other, &t.details), None);
+    s.market.post(&other, &t, &s.a_box(), &s.note(1));
+}
+
 // ── What the operator can and cannot do ──────────────────────────────────────
+
+/// By then anyone can call the job off, and a host may have turned to something else.
+#[test]
+fn a_job_cannot_be_awarded_late() {
+    let s = setup(2);
+    let offers = [Some((4_000, 100)), Some((6_000, 100))];
+    let post = |passed: u64| {
+        let job = s.post();
+        s.bid(job, 0, 4_000, 100, true);
+        s.bid(job, 1, 6_000, 100, true);
+        s.pass(60 + passed);
+        let a = s.by_the_rules(job, BUDGET, &offers);
+        (job, s.market.try_award(&job, &0, &4_000, &100, &BUDGET, &s.evidence(&[]), &s.prove(&a), &s.note(2)))
+    };
+    let (job, late) = post(AWARD_WITHIN);
+    refused!(late, TooLate);
+    s.market.cancel(&job);
+    let (job, in_time) = post(AWARD_WITHIN - 1);
+    assert!(in_time.is_ok());
+    // The same for the next one, when the winner has let it down.
+    s.pass(101);
+    s.market.expire(&job);
+    let a = s.by_the_rules(job, BUDGET, &[None, offers[1]]);
+    s.pass(AWARD_WITHIN);
+    refused!(s.market.try_award(&job, &1, &6_000, &100, &BUDGET, &s.evidence(&[]), &s.prove(&a), &s.note(2)), TooLate);
+    s.market.cancel(&job);
+    s.books_balance();
+}
+
+/// Jobs that take as long as they can, on a network that has become twice as fast.
+#[test]
+fn what_a_job_needs_is_kept_until_its_last_host_is_through() {
+    let s = setup(6);
+    s.env.ledger().with_mut(|l| (l.max_entry_ttl, l.min_persistent_entry_ttl) = (3_110_400, 3_110_000));
+    let pass = |seconds: u64| s.env.ledger().with_mut(|l| (l.timestamp, l.sequence_number) = (l.timestamp + seconds, l.sequence_number + (seconds * 2 / 5) as u32));
+    let week = 7 * DAY as u32;
+    let mut t = s.terms();
+    (t.closes_at, t.max_time, t.review_time) = (START + DAY, week, week);
+    let job = s.post_as(&t);
+    let mut offers: StdVec<_> = (0..6).map(|i| Some((5_000 + i, week))).collect();
+    for (id, offer) in offers.iter().enumerate() {
+        s.bid(job, id as u32, offer.unwrap().0, week, true);
+    }
+    pass(DAY + AWARD_WITHIN - 1);
+    for host in 0..6 {
+        // This is what the operator needs to award it to the next one.
+        assert!(s.market.paper(&job, &Paper::Job).is_some() && s.market.sealed(&job, &NOBODY).is_some(), "round {host}");
+        assert!((host..6).all(|id| s.market.sealed(&job, &id).is_some()), "round {host}");
+        assert_eq!(s.award(job, &offers, &[]), host);
+        if host < 5 {
+            pass(week as u64 + 1);
+            s.market.expire(&job);
+            offers[host as usize] = None;
+            pass(AWARD_WITHIN - 1);
+        }
+    }
+    // And this is what the judge needs.
+    pass(week as u64);
+    s.market.deliver(&job, &s.note(3));
+    pass(week as u64);
+    s.market.reject(&job, &s.note(4));
+    pass(JUDGE_WITHIN);
+    assert!([Paper::Result, Paper::Complaint].iter().all(|which| s.market.paper(&job, which).is_some()));
+    s.market.judge(&job, &true);
+    assert_eq!(s.state(job), State::Paid);
+}
 
 #[test]
 fn the_operator_cannot_award_against_the_bids() {
@@ -568,7 +820,7 @@ fn the_operator_cannot_award_against_the_bids() {
     refused!(award(1, 4_000, 100, BUDGET - 1, &[], &proof), ProofFailed);
     refused!(award(NOBODY, 0, 0, BUDGET, &[], &proof), ProofFailed);
     refused!(award(1, 4_000, 100, BUDGET, &[0], &proof), ProofFailed);
-    refused!(award(1, 4_000, 100, LOCK as u64 + 1, &[], &proof), OverTheLock);
+    refused!(award(1, 4_000, 100, LOCK as u64, &[], &proof), OverTheLock);
     // Leaving the best bid out only works by saying so on chain, with evidence that anyone can check.
     refused!(award(1, 4_000, 100, BUDGET, &[2], &proof), InvalidOutcome);
     refused!(award(1, 4_000, 100, BUDGET, &[0, 0], &proof), InvalidOutcome);
@@ -629,17 +881,17 @@ fn a_payment_and_what_it_is_for_happen_together_or_not_at_all() {
 
     signed(&[pays(&s.client, LOCK), posts(&t)]);
     assert_eq!(post(&t), Ok(Ok(0)));
-    assert_eq!((s.gained(&s.client), m.job(&0).client), (-LOCK, s.client.clone()));
+    assert_eq!((s.gained(&s.client), m.job(&0).client), (POST_FEE - LOCK, s.client.clone()));
     s.books_balance();
 
     signed(&[pays(host, DEPOSIT)]);
     assert!(bid(DEPOSIT).is_err());
     signed(&[bids(DEPOSIT)]);
     assert!(bid(DEPOSIT).is_err());
-    assert_eq!(s.gained(host), 0);
+    assert_eq!(s.gained(host), -BOND);
     signed(&[pays(host, DEPOSIT), bids(DEPOSIT)]);
     assert_eq!(bid(DEPOSIT), Ok(Ok(())));
-    assert_eq!((s.gained(host), m.host(&0).locked, m.job(&0).bids), (-DEPOSIT, DEPOSIT, 1));
+    assert_eq!((s.gained(host), m.host(&0).locked, m.job(&0).bids), (-BOND - DEPOSIT, DEPOSIT, 1));
     s.books_balance();
 }
 
@@ -652,7 +904,7 @@ fn money_that_came_in_by_mistake_can_be_sent_back_and_nothing_else() {
     refused!(s.market.try_refund_paid(&s.client, &78), NotPaidIn);
     s.market.refund_paid(&s.client, &77);
     refused!(s.market.try_refund_paid(&s.client, &1), NotPaidIn);
-    assert_eq!(s.gained(&s.client), -LOCK);
+    assert_eq!(s.gained(&s.client), POST_FEE - LOCK);
     s.books_balance();
 }
 
@@ -702,6 +954,7 @@ fn bids_have_rules() {
     refused!(bid(own, &s.hash(1), &s.a_box()), OwnJob);
     // Without the money for a deposit there is no bid.
     let poor = Address::generate(&s.env);
+    s.give(&poor, BOND);
     let poor_id = s.market.register(&poor, &s.hash(8), &s.text("poor"), &s.text(""));
     assert!(bid(poor_id, &s.hash(1), &s.a_box()).is_err());
     for id in 1..SLOTS {
@@ -744,8 +997,11 @@ fn hosts_register_once_and_can_be_found() {
 #[test]
 fn papers_are_passed_on_and_not_too_long() {
     let s = setup(1);
+    // A job takes up less than a complaint may, because the complaint about it has all of it in it.
+    let job = |bytes: u32| s.market.try_post(&s.client, &s.terms(), &s.a_box(), &Bytes::from_slice(&s.env, &std::vec![0; bytes as usize]));
+    refused!(job(MAX_JOB + 1), TooLong);
+    job(MAX_JOB).unwrap().unwrap();
     let long = Bytes::from_array(&s.env, &[0; MAX_PAPER as usize + 1]);
-    refused!(s.market.try_post(&s.client, &s.terms(), &s.a_box(), &long), TooLong);
     let job = s.awarded(&[(5_000, 100)]);
     refused!(s.market.try_deliver(&job, &long), TooLong);
     s.market.deliver(&job, &s.note(3));
@@ -779,6 +1035,9 @@ fn calls_need_their_partys_authorization() {
     let (open, working, delivered) = (s.post(), s.awarded(&[(5_000, 500)]), s.delivered());
     let disputed = s.delivered();
     s.market.reject(&disputed, &s.note(4));
+    let claimed = s.awarded(&[(5_000, 500)]);
+    s.market.hand_back(&claimed, &Some(s.note(5)));
+    s.market.set_admin(&s.client);
     s.env.set_auths(&[]);
     let m = &s.market;
     let paid_in = s.gained(&s.market.address);
@@ -790,7 +1049,10 @@ fn calls_need_their_partys_authorization() {
     assert!(m.try_refund_paid(&s.client, &1).is_err());
     assert!(m.try_withdraw(&0, &1).is_err());
     assert!(m.try_deliver(&working, &s.note(3)).is_err());
-    assert!(m.try_hand_back(&working).is_err());
+    assert!(m.try_hand_back(&working, &None).is_err());
+    assert!(m.try_answer_claim(&claimed, &0, &true).is_err());
+    assert!(m.try_dismiss_judge(&s.judge).is_err());
+    assert!(m.try_accept_admin().is_err());
     assert!(m.try_approve(&delivered, &5).is_err());
     assert!(m.try_reject(&delivered, &s.note(4)).is_err());
     assert!(m.try_judge(&disputed, &true).is_err());
@@ -836,13 +1098,63 @@ fn the_admin_can_replace_the_operator_and_the_judge() {
     assert_ne!(s.operator, s.judge);
 }
 
+/// Both sides knew the judge when they agreed. An admin that could put in another could decide any dispute.
 #[test]
-fn the_admin_can_be_replaced_too() {
+fn a_dispute_is_decided_by_the_judge_the_job_was_posted_with() {
     let s = setup(1);
-    let next = Address::generate(&s.env);
-    s.market.set_admin(&next);
-    assert_eq!(s.market.config().admin, next);
+    let (first, second) = (s.delivered(), s.delivered());
+    s.market.reject(&first, &s.note(4));
+    let new = Address::generate(&s.env);
+    s.market.set_people(&s.operator, &s.hash(5), &new, &s.hash(4));
+    s.market.reject(&second, &s.note(4));
+    let j = s.market.job(&second);
+    assert_eq!((j.judge, j.judge_key), (s.judge.clone(), s.hash(6)));
+    let as_ = |who: &Address, job: u32| s.market.mock_auths(&[MockAuth { address: who, invoke: &MockAuthInvoke { contract: &s.market.address, fn_name: "judge", args: (job, true).into_val(&s.env), sub_invokes: &[] } }]).try_judge(&job, &true);
+    for job in [first, second] {
+        assert!(as_(&new, job).is_err() && as_(&s.admin, job).is_err());
+        assert!(as_(&s.judge, job).is_ok());
+    }
+    s.env.mock_all_auths();
+    assert_eq!(s.market.job(&s.post()).judge, new);
+}
+
+/// For when its key has leaked. The admin can stop it, and still not decide anything itself.
+#[test]
+fn a_dismissed_judge_decides_nothing() {
+    let s = setup(1);
+    let job = s.delivered();
+    s.market.reject(&job, &s.note(4));
+    let claimed = s.awarded(&[(5_000, 500)]);
+    s.market.hand_back(&claimed, &Some(s.note(5)));
+    assert!(!s.market.dismissed(&s.judge));
+    s.market.dismiss_judge(&s.judge);
+    assert!(s.market.dismissed(&s.judge));
+    refused!(s.market.try_judge(&job, &true), JudgeDismissed);
+    refused!(s.market.try_answer_claim(&claimed, &0, &true), JudgeDismissed);
+    s.pass(JUDGE_WITHIN + 1);
+    s.market.close(&job);
+    assert_eq!(s.state(job), State::Undecided);
+    s.books_balance();
+}
+
+#[test]
+fn a_new_admin_has_to_accept_first() {
+    let s = setup(1);
+    let [wrong, next] = core::array::from_fn(|_| Address::generate(&s.env));
+    refused!(s.market.try_accept_admin(), NoNextAdmin);
     let as_ = |who: &Address| s.market.mock_auths(&[MockAuth { address: who, invoke: &MockAuthInvoke { contract: &s.market.address, fn_name: "set_verified", args: (0u32, true).into_val(&s.env), sub_invokes: &[] } }]).try_set_verified(&0, &true);
+    let accept = |who: &Address| s.market.mock_auths(&[MockAuth { address: who, invoke: &MockAuthInvoke { contract: &s.market.address, fn_name: "accept_admin", args: ().into_val(&s.env), sub_invokes: &[] } }]).try_accept_admin();
+    // An address that nobody has the key to does no harm.
+    s.market.set_admin(&wrong);
+    assert_eq!((s.market.config().admin, s.market.next_admin()), (s.admin.clone(), Some(wrong.clone())));
+    assert!(as_(&s.admin).is_ok());
+    s.env.mock_all_auths();
+    s.market.set_admin(&next);
+    assert!(accept(&wrong).is_err() && accept(&s.admin).is_err());
+    assert!(as_(&next).is_err());
+    assert!(accept(&next).is_ok());
+    assert_eq!((s.market.config().admin, s.market.next_admin()), (next.clone(), None));
     assert!(as_(&s.admin).is_err());
     assert!(as_(&next).is_ok());
+    refused!(s.market.try_accept_admin(), NoNextAdmin);
 }

@@ -1,11 +1,14 @@
 import type { Keypair } from '@stellar/stellar-sdk'
 import {
+  asResult,
   BEACON,
   calls,
-  detailsHash,
+  handoverProblem,
   isSealKey,
   KeyCaller,
   openHandover,
+  RESULT_FORM,
+  sealClaim,
   sealKeyFrom,
   sealOffer,
   sealResult,
@@ -21,6 +24,8 @@ import {
   type SentTx,
 } from '@market/core'
 import { checkLeftOut, type LeftOut } from './audit.ts'
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 export interface HostClientOptions {
   market: MarketContract
@@ -55,9 +60,10 @@ export class HostClient {
     return me
   }
 
-  /** Join the market. */
+  /** Join the market. This puts up the market's bond for new hosts (`MarketConfig.hostBond`), which comes back after the first good jobs. */
   async register(name: string, hardware: string): Promise<{ id: number; hash: string }> {
-    const sent = await this.market.send(this.caller, calls.register(this.key.publicKey(), this.boxKey.publicKey, name, hardware))
+    const { hostBond } = await this.market.config(true)
+    const sent = await this.market.send(this.caller, calls.register(this.key.publicKey(), this.boxKey.publicKey, name, hardware, hostBond))
     this.known = Number(sent.returnValue)
     return { id: this.known, hash: sent.hash }
   }
@@ -85,21 +91,54 @@ export class HostClient {
     return this.market.send(this.caller, calls.bid(job, await this.id(), await this.seal(job, offer), standby))
   }
 
-  /** The full job, for its winner. Undefined if it does not open, is not the job that was posted or cannot be delivered, and then it should be handed back. */
-  async handover(job: Job): Promise<FullJob | undefined> {
-    if (!isSealKey(job.terms.replyKey)) return undefined
-    const letter = await this.market.paper(job.id, 'handover')
+  /** The full job, for its winner, or what is wrong with it. Then it should be handed back, and the judge will see it the same way. */
+  async open(job: Job): Promise<{ full: FullJob } | { problem: string }> {
+    return this.read(job, await this.handed(job.id))
+  }
+
+  private read(job: Job, letter?: Uint8Array): { full: FullJob } | { problem: string } {
     const full = letter && openHandover(letter, this.market.tag(job.id), this.boxKey)
-    return full && Buffer.from(detailsHash(full)).equals(Buffer.from(job.terms.details)) ? full : undefined
+    const problem = handoverProblem(job, full)
+    return problem ? { problem } : { full: full! }
   }
 
-  deliver(job: Job, output: unknown): Promise<SentTx> {
-    return this.market.send(this.caller, calls.deliver(job.id, sealResult(output, this.market.tag(job.id), job.terms.replyKey)))
+  /** The full job, or undefined if it is not what was posted. */
+  async handover(job: Job): Promise<FullJob | undefined> {
+    const found = await this.open(job)
+    return 'full' in found ? found.full : undefined
   }
 
-  /** Give a job back right after winning it, at no cost. */
-  handBack(job: number): Promise<SentTx> {
-    return this.market.send(this.caller, calls.handBack(job))
+  /** What the operator handed over. If it is not there, an RPC may be a little behind, and handing the job back for that would cost half the deposit. */
+  private async handed(job: number): Promise<Uint8Array | undefined> {
+    for (let tries = 1; ; tries++) {
+      const letter = await this.market.paper(job, 'handover')
+      if (letter || tries >= 5) return letter
+      await pause(2000)
+    }
+  }
+
+  /** Hand in a result. One that cannot be a result of this kind of work is refused here, because it would lose the deposit. */
+  async deliver(job: Job, output: unknown): Promise<SentTx> {
+    // If the job cannot be read just now, the result goes in as it is: there is a deadline to meet.
+    const found = this.read(job, await this.market.paper(job.id, 'handover').catch(() => undefined))
+    const work = 'full' in found ? found.full.work : undefined
+    const result = work ? asResult(work, output) : output
+    if (work && result === undefined) throw new Error(`that cannot be the result of this job. It has to be ${RESULT_FORM[work.kind]}`)
+    return this.market.send(this.caller, calls.deliver(job.id, sealResult(result, this.market.tag(job.id), job.terms.replyKey)))
+  }
+
+  /**
+   * Give a job back right after winning it. The host has read it by now, so this
+   * costs half its deposit and counts in its record. If it was not handed the
+   * job that was posted, or gives another `reason` why it is not at fault, that
+   * goes to the judge, who can undo it. Returns whether it did.
+   */
+  async handBack(id: number, reason?: string): Promise<SentTx & { claimed: boolean }> {
+    const job = await this.market.job(id)
+    const letter = await this.handed(id)
+    const claimed = reason !== undefined || 'problem' in this.read(job, letter)
+    const claim = claimed ? sealClaim(job, this.market.tag(id), await this.id(), letter, this.boxKey, reason) : undefined
+    return { ...(await this.market.send(this.caller, calls.handBack(id, claim))), claimed }
   }
 
   async topUp(amount: bigint): Promise<SentTx> {

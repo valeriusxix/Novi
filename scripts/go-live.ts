@@ -133,4 +133,6 @@ console.log(`
 The market is up. For the site (apps/site/src/config.ts, and connect-src in vercel.json):
 
   market contract  ${settings.operator.MARKET_CONTRACT}
-  operator         https://${domain}`)
+  operator         https://${domain}
+
+The admin still has to accept the market: call accept_admin on it with that account (the setup step says how).`)

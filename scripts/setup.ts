@@ -5,8 +5,9 @@
  *   2. uploads and deploys the market contract
  *   3. has five demo hosts join, each with an account and prices of its own,
  *      and marks them verified (which stands in for a check of their hardware)
- *   4. hands the market to the admin account in MARKET_ADMIN (G...), if there is one. The key that
- *      this script made for the admin is good for nothing after that.
+ *   4. offers the market to the admin account in MARKET_ADMIN (G...), if there is one. Its owner has
+ *      to accept that (`accept_admin`). The key that this script made for the admin is good for
+ *      nothing after that.
  *
  * Run `npm run build:contracts` first. Safe to run again: it reuses what exists.
  */
@@ -32,6 +33,10 @@ const FEE_BPS = 100
 const RATING_UNIT = xlmToStroops('1')
 /** The least a job locks. */
 const MIN_LOCK = xlmToStroops('1')
+/** What posting a job costs, so that nobody floods the market with jobs that they call off or never award. */
+const POST_FEE = xlmToStroops('0.1')
+/** What a new host puts up until it has done three good jobs, so that a bad record cannot be left behind for free. */
+const HOST_BOND = xlmToStroops('5')
 
 const newAdmin = envOr('MARKET_ADMIN', '')
 if (newAdmin && !StrKey.isValidEd25519PublicKey(newAdmin)) throw new Error('MARKET_ADMIN has to be the address of an account (G...), and never its secret')
@@ -64,6 +69,8 @@ if (s.market?.wasm !== code.wasmHash) {
       feeBps: FEE_BPS,
       ratingUnit: RATING_UNIT,
       minLock: MIN_LOCK,
+      postFee: POST_FEE,
+      hostBond: HOST_BOND,
       beaconGenesis: BEACON.genesis,
       beaconPeriod: BEACON.period,
     }),
@@ -91,5 +98,9 @@ for (const host of s.hosts) if (!verified.has(host.id!)) logTx(s, `verify host $
 console.log(`  ${s.hosts.length} hosts can bid`)
 
 if (newAdmin && (await market.config(true)).admin === admin.publicKey()) {
-  logTx(s, `hand the market to its admin ${newAdmin}`, (await market.send(asAdmin, calls.setAdmin(newAdmin))).hash)
+  if ((await market.nextAdmin()) !== newAdmin) logTx(s, `offer the market to its admin ${newAdmin}`, (await market.send(asAdmin, calls.setAdmin(newAdmin))).hash)
+  console.log(`
+  !! One step is left, and only ${newAdmin} can take it:
+     call accept_admin on ${market.id}, for example at https://lab.stellar.org/smart-contracts/contract-explorer
+     Until then a key that was made here is the admin. If you throw that away first, nobody can replace the operator or the judge.`)
 }

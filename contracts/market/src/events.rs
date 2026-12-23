@@ -14,6 +14,20 @@ pub struct PeopleChanged {
     pub judge_key: BytesN<32>,
 }
 
+/// Somebody is to become the admin, and has to accept it first.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    pub admin: Address,
+}
+
+/// This judge decides nothing any more, for example because its key leaked.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JudgeDismissed {
+    pub judge: Address,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminChanged {
@@ -69,7 +83,7 @@ pub struct JobAwarded {
     pub due_at: u64,
 }
 
-/// The winner did not deliver in time, or gave the job back (and then nothing is lost).
+/// The winner did not deliver in time, or gave the job back (and then half is lost).
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostLetDown {
@@ -77,6 +91,18 @@ pub struct HostLetDown {
     pub job: u32,
     pub host_id: u32,
     pub lost: i128,
+    pub handed_back: bool,
+}
+
+/// The judge has answered a host that handed a job back and said it was not its
+/// fault. `back` is what the host has back, and 0 if the judge did not agree.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimAnswered {
+    #[topic]
+    pub job: u32,
+    pub host_id: u32,
+    pub back: i128,
 }
 
 #[contractevent]

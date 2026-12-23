@@ -9,7 +9,7 @@ import { readOwn, writeOwn } from './files.ts'
 export class Allowance {
   constructor(
     private readonly file: string,
-    /** For one job or one deposit. */
+    /** For one job, one deposit or one bond. */
     readonly atOnce: bigint,
     /** In all, since the file was made. */
     private readonly total: bigint,

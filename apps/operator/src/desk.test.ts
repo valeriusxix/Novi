@@ -172,7 +172,7 @@ describe('calls that are sent for others', () => {
 
   it('are only the ones that need their own signature', async () => {
     const { auth } = await approve(Keypair.random())
-    for (const fn of ['set_people', 'set_admin', 'award', 'post_paid', 'bid_paid', 'refund_paid', 'judge', 'transfer']) expect((await send('/calls', { fn, args: [], auth })).status, fn).toBe(400)
+    for (const fn of ['set_people', 'set_admin', 'accept_admin', 'dismiss_judge', 'award', 'post_paid', 'bid_paid', 'refund_paid', 'judge', 'answer_claim', 'transfer']) expect((await send('/calls', { fn, args: [], auth })).status, fn).toBe(400)
   })
 
   it('never count the sender’s own signature, or the operator’s, for the call', async () => {

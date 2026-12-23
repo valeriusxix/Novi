@@ -21,6 +21,10 @@ export interface MarketConfig {
   ratingUnit: bigint
   /** The least a job locks. */
   minLock: bigint
+  /** What posting a job costs. It is part of the lock, goes to the operator, and does not come back. */
+  postFee: bigint
+  /** What a host puts up to join, and has back after its first good jobs. */
+  hostBond: bigint
   beaconGenesis: number
   beaconPeriod: number
 }
@@ -36,6 +40,8 @@ export interface MarketHost {
   /** Money it has in the market: free, and locked as deposits. */
   balance: bigint
   locked: bigint
+  /** What it put up to join, if it does not have that back yet. */
+  bond: bigint
   /** Out of 1000. */
   rating: number
   strikes: number
@@ -67,6 +73,8 @@ export interface Terms {
   reviewTime: number
   /** Whether the next best bid takes over if the winner lets the job down. */
   fallback: boolean
+  /** Hosts rated below this cannot bid. */
+  minRating: number
 }
 
 /** In the contract's order. From `paid` on, the job is over. */
@@ -85,6 +93,8 @@ export interface JobBid {
   unreadable: boolean
   /** It won, and let the job down. */
   tried: boolean
+  /** It handed the job back, says that this was not its fault, and has no answer from the judge. */
+  claims: boolean
 }
 
 export interface Job {
@@ -109,13 +119,27 @@ export interface Job {
   dueAt?: number
   /** SHA-256 of the sealed result. */
   result?: Uint8Array
+  /** Who decides about this job, and the key to seal for it. It stays the one there was when the job was posted. */
+  judge: string
+  judgeKey: Uint8Array
+}
+
+/** What a host says about a job that it handed back (see claim.ts). */
+export interface Claim {
+  /** Unix seconds */
+  at: number
+  /** The part of its deposit that is at stake. */
+  lost: bigint
+  /** What the operator had handed it. */
+  handover?: Uint8Array
+  sealed: Uint8Array
 }
 
 /** What parties hand each other through the contract, in its order. */
 export const PAPERS = ['job', 'handover', 'result', 'complaint'] as const
 export type Paper = (typeof PAPERS)[number]
 
-/** Seconds the judge has to decide a dispute, as in the contract. */
+/** Seconds the judge has to decide a dispute or to answer a claim, as in the contract. */
 export const JUDGE_WITHIN = 7 * 86_400
 
 const NOBODY = CLIENT
@@ -135,6 +159,8 @@ function readConfig(v: Raw): MarketConfig {
     feeBps: Number(v.fee_bps),
     ratingUnit: big(v.rating_unit),
     minLock: big(v.min_lock),
+    postFee: big(v.post_fee),
+    hostBond: big(v.host_bond),
     beaconGenesis: Number(v.beacon_genesis),
     beaconPeriod: Number(v.beacon_period),
   }
@@ -150,6 +176,7 @@ export function readHost(v: Raw): MarketHost {
     verified: Boolean(v.verified),
     balance: big(v.balance),
     locked: big(v.locked),
+    bond: big(v.bond),
     rating: Number(v.rating),
     strikes: Number(v.strikes),
     suspendedUntil: Number(v.suspended_until),
@@ -187,6 +214,7 @@ export function readJob(v: Raw): Job {
       maxTime: Number(t.max_time),
       reviewTime: Number(t.review_time),
       fallback: Boolean(t.fallback),
+      minRating: Number(t.min_rating),
     },
     openedAt: Number(v.opened_at),
     round: big(v.round),
@@ -200,11 +228,14 @@ export function readJob(v: Raw): Job {
       standby: has(v.standby, i),
       unreadable: has(v.unreadable, i),
       tried: has(v.tried, i),
+      claims: has(v.claims, i),
     })),
     winner: slot === NOBODY ? undefined : { slot, hostId: Number(hosts[slot]), price: big(v.price), time: Number(v.time) },
     startedAt: some(v.started_at),
     dueAt: some(v.due_at),
     result: v.result ? bytes(v.result) : undefined,
+    judge: String(v.judge),
+    judgeKey: bytes(v.judge_key),
   }
 }
 
@@ -247,6 +278,8 @@ export function configScVal(c: MarketConfig): xdr.ScVal {
     fee_bps: u32(c.feeBps),
     rating_unit: i128(c.ratingUnit),
     min_lock: i128(c.minLock),
+    post_fee: i128(c.postFee),
+    host_bond: i128(c.hostBond),
     beacon_genesis: u64(c.beaconGenesis),
     beacon_period: u64(c.beaconPeriod),
   })
@@ -265,6 +298,7 @@ function termsScVal(t: Terms): xdr.ScVal {
     max_time: u32(t.maxTime),
     review_time: u32(t.reviewTime),
     fallback: nativeToScVal(t.fallback),
+    min_rating: u32(t.minRating),
   })
 }
 
@@ -287,7 +321,8 @@ const REFUSALS: Record<number, string> = {
   110: 'there is no such host',
   111: 'this account has joined as a host already',
   112: 'the name or the hardware is longer than 64 characters',
-  113: 'this host has missed too many deadlines and is suspended',
+  113: 'this host has let down too many jobs and is suspended',
+  114: 'the client of this job takes no bids from hosts with a rating as low as this one has',
   120: 'there is no such job',
   121: 'the terms do not add up: check the times, the weights and the length of the summary',
   122: 'bidding for this job is over',
@@ -296,13 +331,17 @@ const REFUSALS: Record<number, string> = {
   125: 'this host has bid for this job already',
   126: 'the sealed bid is not one the market can take',
   127: 'nobody can bid for a job of their own',
+  128: 'this very job has been posted already',
   130: 'the job is past that step, or not there yet',
-  132: 'the budget is more than was locked for the job',
+  132: 'the budget is more than was locked for the job, less the price of posting it',
   133: 'the proof does not hold',
   134: 'it is too early for that',
   135: 'it is too late for that',
   136: 'a result is worth one to five stars',
-  137: 'it is too long: the market passes on up to 8 KB',
+  137: 'it is too long: the market passes on up to 8 KB, and a job may take up 5 KB of that',
+  138: 'this host has not asked for its deposit back, or has its answer',
+  139: 'the judge of this job has been dismissed, and nobody decides in its place',
+  140: 'nobody has been named as the next admin',
 }
 
 /** The market's own reason for refusing a call, in words. Undefined if something else went wrong. */
@@ -314,12 +353,16 @@ export function refusal(e: unknown): string | undefined {
 
 /** The market's calls. `MarketContract` sends them; an x402 request carries one inside. */
 export const calls = {
-  register: (account: string, boxKey: Uint8Array, name: string, hardware: string): Call => ({ fn: 'register', args: [address(account), blob(boxKey), text(name), text(hardware)] }),
+  /** `bond` is what the market asks of a new host (`MarketConfig.hostBond`). */
+  register: (account: string, boxKey: Uint8Array, name: string, hardware: string, bond: bigint): Call => ({ fn: 'register', args: [address(account), blob(boxKey), text(name), text(hardware)], pays: bond }),
   topUp: (from: string, hostId: number, amount: bigint): Call => ({ fn: 'top_up', args: [address(from), u32(hostId), i128(amount)], pays: amount }),
   withdraw: (hostId: number, amount: bigint): Call => ({ fn: 'withdraw', args: [u32(hostId), i128(amount)] }),
   setVerified: (hostId: number, verified: boolean): Call => ({ fn: 'set_verified', args: [u32(hostId), nativeToScVal(verified)] }),
   setPeople: (p: Pick<MarketConfig, 'operator' | 'sealKey' | 'judge' | 'judgeKey'>): Call => ({ fn: 'set_people', args: [address(p.operator), blob(p.sealKey), address(p.judge), blob(p.judgeKey)] }),
+  /** Name the next admin, who then has to accept. */
   setAdmin: (admin: string): Call => ({ fn: 'set_admin', args: [address(admin)] }),
+  acceptAdmin: (): Call => ({ fn: 'accept_admin', args: [] }),
+  dismissJudge: (judge: string): Call => ({ fn: 'dismiss_judge', args: [address(judge)] }),
 
   post: (client: string, t: Terms, budgetBox: Uint8Array, sealedJob: Uint8Array): Call => ({ fn: 'post', args: [address(client), termsScVal(t), blob(budgetBox), blob(sealedJob)], pays: t.lock }),
   /** With an x402 payment of the lock next to it. */
@@ -340,7 +383,9 @@ export const calls = {
   },
   cancel: (job: number): Call => ({ fn: 'cancel', args: [u32(job)] }),
   deliver: (job: number, sealedResult: Uint8Array): Call => ({ fn: 'deliver', args: [u32(job), blob(sealedResult)] }),
-  handBack: (job: number): Call => ({ fn: 'hand_back', args: [u32(job)] }),
+  /** `claim`: why that is not the host's fault, for the judge (`sealClaim`). */
+  handBack: (job: number, claim?: Uint8Array): Call => ({ fn: 'hand_back', args: [u32(job), claim ? blob(claim) : xdr.ScVal.scvVoid()] }),
+  answerClaim: (job: number, hostId: number, agree: boolean): Call => ({ fn: 'answer_claim', args: [u32(job), u32(hostId), nativeToScVal(agree)] }),
   expire: (job: number): Call => ({ fn: 'expire', args: [u32(job)] }),
   approve: (job: number, stars: number): Call => ({ fn: 'approve', args: [u32(job), u32(stars)] }),
   settle: (job: number): Call => ({ fn: 'settle', args: [u32(job)] }),
@@ -381,11 +426,6 @@ export class MarketContract {
     return this.known.config
   }
 
-  /** When its operator, its judge and their keys were last set (unix seconds). */
-  peopleSince(): Promise<number> {
-    return this.view('people_since').then(Number)
-  }
-
   async job(id: number): Promise<Job> {
     return readJob((await this.view('job', u32(id))) as Raw)
   }
@@ -409,6 +449,29 @@ export class MarketContract {
   async evidence(job: number, hostId: number): Promise<(Evidence & { sealKey: Uint8Array }) | undefined> {
     const e = (await this.view('evidence', u32(job), u32(hostId))) as Raw | null | undefined
     return e ? { sealKey: bytes(e.seal_key), shared: bytes(e.shared), proof: bytes(e.proof) } : undefined
+  }
+
+  /** What a host says about a job that it handed back, while it is kept. */
+  async claim(job: number, hostId: number): Promise<Claim | undefined> {
+    const c = (await this.view('claim', u32(job), u32(hostId))) as Raw | null | undefined
+    return c ? { at: Number(c.at), lost: big(c.lost), handover: c.handover ? bytes(c.handover) : undefined, sealed: bytes(c.sealed) } : undefined
+  }
+
+  /** The job that a client posted with these details, if it was not long ago. */
+  async posted(client: string, details: Uint8Array): Promise<number | undefined> {
+    const id = await this.view('posted', address(client), blob(details))
+    return id === undefined || id === null ? undefined : Number(id)
+  }
+
+  /** Whether the admin has dismissed this judge. Then it decides nothing any more, and nobody else does in its place. */
+  dismissed(judge: string): Promise<boolean> {
+    return this.view('dismissed', address(judge)).then(Boolean)
+  }
+
+  /** Who has been named as the next admin and has not accepted yet. */
+  async nextAdmin(): Promise<string | undefined> {
+    const admin = await this.view('next_admin')
+    return admin ? String(admin) : undefined
   }
 
   async paper(job: number, which: Paper): Promise<Uint8Array | undefined> {

@@ -25,12 +25,13 @@ export async function readAnswer(res: Response): Promise<Record<string, unknown>
  *
  * If the operator has no room for it, the account sends the call itself, if it
  * has the money for that. Somebody who keeps the operator busy must not be able
- * to make a host miss its deadline.
+ * to make a host miss its deadline. It is the same signed call then, and not
+ * another one, so if the operator sends it after all only one of them counts.
  */
 export function sponsoredBy(operator: string, key: Keypair, fetchImpl: typeof fetch = (...a) => fetch(...a)): Caller {
   const url = serverUrl(operator)
   const own = new KeyCaller(key)
-  const sponsored = new SponsoredCaller(key, async (call: SignedCall): Promise<SentTx> => {
+  const ask = async (call: SignedCall): Promise<SentTx> => {
     const res = await fetchImpl(`${url}/calls`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -39,19 +40,18 @@ export function sponsoredBy(operator: string, key: Keypair, fetchImpl: typeof fe
     })
     const { hash, returnValue, ledger } = await readAnswer(res)
     return { hash: String(hash), returnValue, ledger: typeof ledger === 'number' ? ledger : undefined }
-  })
-  return {
-    address: key.publicKey(),
-    call: async (server, contractId, call) => {
-      try {
-        return await sponsored.call(server, contractId, call)
-      } catch (full) {
-        if (!(full instanceof OperatorError) || (full.status !== 429 && full.status !== 503)) throw full
-        return own.call(server, contractId, call).catch((e: unknown) => {
-          // What the market said, or that nobody knows yet, is worth more than that there was no room.
-          throw refusal(e) || e instanceof TxUnknownError ? e : full
-        })
-      }
-    },
   }
+  return new SponsoredCaller(key, async (call, server, contractId) => {
+    try {
+      return await ask(call)
+    } catch (full) {
+      if (!(full instanceof OperatorError) || (full.status !== 429 && full.status !== 503)) throw full
+      return own.sendSigned(server, contractId, call).catch((e: unknown) => {
+        // A signature counts once, so this one has been used.
+        if (/Error\(Auth, ExistingValue\)/.test(String(e))) throw new Error('the operator has sent this after all, although it said that it had no room. Look at the market before you do it again')
+        // What the market said, or that nobody knows yet, is worth more than that there was no room.
+        throw refusal(e) || e instanceof TxUnknownError ? e : full
+      })
+    }
+  })
 }

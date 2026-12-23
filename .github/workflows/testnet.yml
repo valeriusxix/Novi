@@ -55,7 +55,7 @@ jobs:
       - name: Install the small language model runtime
         if: inputs.model
         run: npm install --no-save @huggingface/transformers@3.8.1
-      - name: Seven jobs end to end, two of them over x402
+      - name: Nine jobs end to end, two of them over x402
         env:
           MARKET_E2E_FUND: ${{ inputs.private && 'pool' || 'plain' }}
           MARKET_HOST_MODEL: ${{ inputs.model && 'HuggingFaceTB/SmolLM2-135M-Instruct' || '' }}

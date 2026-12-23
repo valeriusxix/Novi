@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Beacon, KeyCaller } from '@market/core'
 import { FakeMarket } from '@market/core/testing'
 import { HostClient, MarketClient } from '@market/sdk'
-import { Keeper } from './keeper.ts'
+import { inTurn, Keeper } from './keeper.ts'
 
 let market: FakeMarket
 let client: MarketClient
@@ -111,6 +111,50 @@ describe('the keeper', () => {
     expect(log.at(-1)).toContain('the network is busy')
     await pass(4)
     expect(market.calls).toEqual(['post', 'expire'])
+  })
+
+  it('is not held up by a flood of small jobs, nor holds those up for ever', async () => {
+    // A transaction takes a ledger, and one account has one in each.
+    const real = market.send.bind(market)
+    let line: Promise<unknown> = Promise.resolve()
+    const order: number[] = []
+    market.send = (from, call) => {
+      if (call.fn !== 'award') return real(from, call)
+      const sent = line.then(() => new Promise((r) => setTimeout(r, 5000))).then(() => real(from, call))
+      line = sent.then(() => order.push(market.sent.at(-1)!.args[0] as number))
+      return sent
+    }
+    const postFor = async (lock: bigint) => {
+      const { id } = await client.post({ work: { kind: 'primes', n: 100 }, budget: 100n, lock, window: 30, maxTime: 60, reviewTime: 60 })
+      await host.bid(await market.job(id), { price: 50n, time: 6000 })
+      return id
+    }
+    const flood = []
+    for (let i = 0; i < 50; i++) flood.push(await postFor(200n))
+    const large = await postFor(5000n)
+    await pass(30 + 60)
+    expect(order.length).toBeGreaterThan(6)
+    expect(order.length).toBeLessThan(15) // so most of them still wait
+    expect(order.indexOf(large)).toBeGreaterThanOrEqual(0)
+    expect(order.indexOf(large)).toBeLessThan(4)
+    expect(order).toContain(flood[0])
+  })
+
+  it('takes awards first, and then the most money and the longest wait in turn', async () => {
+    const make = async (lock: bigint, state: 'open' | 'delivered', closesAt: number) => {
+      const { id } = await client.post({ work: { kind: 'primes', n: 100 }, budget: 100n, lock, window: 30 })
+      const job = await market.job(id)
+      return { ...job, state, terms: { ...job.terms, closesAt }, bids: [{ hostId: 0 } as (typeof job.bids)[0]] }
+    }
+    const [richest, old, large, small] = [await make(9000n, 'delivered', 1), await make(200n, 'open', 5), await make(1000n, 'open', 9), await make(200n, 'open', 7)]
+    let due = [richest, small, large, old]
+    const order = []
+    for (let turn = 0; due.length; turn++) {
+      const next = inTurn(due, turn)
+      order.push(next)
+      due = due.filter((j) => j !== next)
+    }
+    expect(order).toEqual([large, old, small, richest])
   })
 
   it('finds the jobs of a market it has never seen, however many there are', async () => {

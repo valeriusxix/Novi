@@ -8,10 +8,10 @@
  *   MARKET_OPERATOR_URL  the operator's server (optional). With it the agent pays over x402 and needs
  *                        no money for fees. Without it, it sends its own transactions.
  *   MARKET_RPC_URL       Soroban RPC (optional, defaults to testnet)
- *   MARKET_AGENT_DIR     where it keeps the jobs it put out, and what it has locked so far (default ~/.stellar-market)
+ *   MARKET_AGENT_DIR     where it keeps its notes on the jobs it put out, and what it has locked so far (default ~/.stellar-market)
  *
  * Limits the owner sets, which the agent cannot change (XLM; defaults in brackets):
- *   MARKET_MAX_LOCK   most it may lock at once, for one job or one deposit (10)
+ *   MARKET_MAX_LOCK   most it may lock at once, for one job, one deposit or the bond of a new host (10)
  *   MARKET_MAX_TOTAL  most it locks in all, also across restarts (50)
  *   MARKET_ASK_OWNER  yes to have the owner asked before each step that locks or pays money (no)
  *
@@ -25,7 +25,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Keypair } from '@stellar/stellar-sdk'
 import { z } from 'zod'
-import { envFlag, envOr, MarketContract, refusal, requireEnv, rpcServer, stroopsToXlm, WORK_LIMITS, xlmToStroops, type Job, type MarketHost, type Work } from '@market/core'
+import { envFlag, envOr, MarketContract, REASON_BYTES, refusal, requireEnv, RESULT_FORM, rpcServer, stroopsToXlm, WORK_LIMITS, xlmToStroops, type Job, type MarketHost, type Work } from '@market/core'
 import { HostClient, lockFor, MarketClient, OperatorError, sponsoredBy, type Posting } from '@market/sdk'
 import { bidOverX402, postOverX402 } from '@market/sdk/x402'
 import { Allowance } from './allowance.ts'
@@ -77,6 +77,7 @@ const time = (unix?: number) => (unix ? new Date(unix * 1000).toISOString() : un
 
 const jobView = (j: Job) => ({
   job: j.id,
+  yours: j.client === key.publicKey(),
   state: j.state,
   kind: j.terms.kind,
   summary: j.terms.summary,
@@ -86,6 +87,7 @@ const jobView = (j: Job) => ({
   bids: j.bids.length,
   bidding_ends: time(j.terms.closesAt),
   max_minutes: j.terms.maxTime / 60,
+  hosts_need_a_rating_of: j.terms.minRating || undefined,
   what_counts: j.terms.weights,
   budget_xlm: j.budget,
   winner: j.winner && { host: j.winner.hostId, price_xlm: j.winner.price, minutes: j.winner.time / 60 },
@@ -101,6 +103,7 @@ const hostView = (h: MarketHost) => ({
   suspended_until: h.suspendedUntil > Date.now() / 1000 ? time(h.suspendedUntil) : undefined,
   balance_xlm: h.balance,
   deposits_xlm: h.locked,
+  bond_xlm: h.bond || undefined,
 })
 
 const xlm = z.string().regex(/^\d+(\.\d{1,7})?$/)
@@ -123,8 +126,8 @@ server.registerTool(
     annotations: FINAL,
     description:
       'Put a job up for sealed bids among people, agents and machines with compute. Your budget stays hidden until bidding is over, and only the winner gets to read the job itself. ' +
-      'The money goes into escrow at once: a round sum above your budget, of which you get back what the job does not cost. The best bid wins on price, rating and time, by weights you choose. ' +
-      `The winner is paid once you approve the result, so look with job_status and then approve or reject. The owner allows ${stroopsToXlm(allowance.atOnce)} XLM in escrow for one job.`,
+      'The money goes into escrow at once: a round sum above your budget, of which you get back what the job does not cost, less a small price for posting. The best bid wins on price, rating and time, by weights you choose. ' +
+      `The winner is paid once you approve the result, so look with job_status and then approve or reject. The job may take up ${WORK_LIMITS.bytesMax} bytes; put what is longer behind a link, and never put passwords or keys in it, as the operator and the winner can read them. The owner allows ${stroopsToXlm(allowance.atOnce)} XLM in escrow for one job.`,
     inputSchema: {
       work,
       budget_xlm: xlm.describe('The most you pay, for example "3.5". Hidden from bidders.'),
@@ -133,14 +136,15 @@ server.registerTool(
       max_minutes: z.number().min(0.5).max(10_080).optional().describe('The longest the work may take. Default 60. A winner that misses its own deadline loses its deposit.'),
       review_minutes: z.number().min(0.5).max(10_080).optional().describe('How long you have to look at the result. Default 1440. After that it counts as approved.'),
       weights: z.object({ price: z.number().int(), rating: z.number().int(), time: z.number().int() }).optional().describe('What counts for how much, adding up to 100. Default 50, 30, 20.'),
+      min_rating: z.number().int().min(0).max(1000).optional().describe('Hosts rated below this cannot bid. A new host has 300, and it takes good jobs to get past 500. Default 0, so everyone can.'),
     },
   },
-  answer(async (a: { work: Work; budget_xlm: string; summary?: string; bidding_minutes?: number; max_minutes?: number; review_minutes?: number; weights?: Posting['weights'] }) => {
+  answer(async (a: { work: Work; budget_xlm: string; summary?: string; bidding_minutes?: number; max_minutes?: number; review_minutes?: number; weights?: Posting['weights']; min_rating?: number }) => {
     if (a.work.kind === 'custom' && !a.summary) throw new Error('custom work needs a summary, or nobody can tell whether to bid')
     const seconds = (minutes?: number) => minutes && Math.round(minutes * 60)
     const budget = xlmToStroops(a.budget_xlm)
-    const lock = lockFor(budget, (await market.config()).minLock)
-    const posting: Posting = { work: a.work, summary: a.summary, budget, lock, weights: a.weights, window: seconds(a.bidding_minutes), maxTime: seconds(a.max_minutes), reviewTime: seconds(a.review_minutes) }
+    const lock = lockFor(budget, await market.config(), { most: allowance.atOnce })
+    const posting: Posting = { work: a.work, summary: a.summary, budget, lock, weights: a.weights, window: seconds(a.bidding_minutes), maxTime: seconds(a.max_minutes), reviewTime: seconds(a.review_minutes), minRating: a.min_rating }
     await askOwner(`Put out a job, with ${stroopsToXlm(lock)} XLM in escrow and a budget of ${stroopsToXlm(budget)} XLM?`)
     const posted = await allowance.within(lock, 'the escrow', () => (operator ? postOverX402(client, posting, { operator }) : client.post(posting)))
     book.add(posted.id, { full: posted.full, budget: String(budget) })
@@ -165,7 +169,7 @@ server.registerTool(
     // The operator has to have a reason for each bid it left out. Checked here, so that nobody has to take its word.
     const leftOut = await client.leftOut(j).catch(() => [])
     const bids_left_out = leftOut.length ? leftOut.map((l) => ({ host: l.hostId, the_operator_had_a_reason: l.fair ?? 'cannot be told any more' })) : undefined
-    return { ...jobView(j), bids_left_out, yours: mine, your_budget_xlm: mine && book.get(job) ? BigInt(book.get(job)!.budget) : undefined, ...(result && { result: result.output, about_the_result: STRANGER }) }
+    return { ...jobView(j), bids_left_out, your_budget_xlm: mine && book.get(job) ? BigInt(book.get(job)!.budget) : undefined, ...(result && { result: result.output, about_the_result: STRANGER }) }
   }),
 )
 
@@ -191,13 +195,13 @@ server.registerTool(
     title: 'Reject a result',
     annotations: FINAL,
     description: 'Say that a delivered result is not what was asked for. The judge decides who is right. You put up a deposit for it, a tenth of the escrow, and lose it if the judge sides with the host. If the judge does not decide in a week, nobody gets the price: you do not have it back, the host does not get it, and each loses half a deposit. So only reject what is really wrong.',
-    inputSchema: { job: jobId, reason: z.string().min(1).max(2000).describe('What is wrong with it. Only the judge reads this.') },
+    inputSchema: { job: jobId, reason: z.string().min(1).max(REASON_BYTES).describe('What is wrong with it. Only the judge reads this.') },
   },
   answer(async ({ job, reason }: { job: number; reason: string }) => {
-    const [j, note] = [await market.job(job), book.get(job)]
-    if (!note) throw new Error('this agent did not put out that job, or no longer has its text')
+    const j = await market.job(job)
+    if (j.client !== key.publicKey()) throw new Error('this agent did not put out that job')
     await askOwner(`Reject the result of job ${job}, with a deposit of ${stroopsToXlm(j.deposit)} XLM that is lost if the judge sides with the host?`)
-    await allowance.within(j.deposit, 'the deposit', () => client.reject(j, reason, note.full))
+    await allowance.within(j.deposit, 'the deposit', () => client.reject(j, reason, book.get(job)?.full))
     return jobView(await market.job(job))
   }),
 )
@@ -231,12 +235,16 @@ server.registerTool(
   'join_as_host',
   {
     title: 'Join as a host',
-    annotations: CHANGES,
-    description: 'Join the market so that you can bid for jobs. Needed once. Without having joined, this shows nothing; after that it shows your rating and your money in the market.',
+    annotations: FINAL,
+    description: 'Join the market so that you can bid for jobs. Needed once. It takes a bond, which goes to your balance in the market after your first three good jobs. If you have joined already, this only shows your rating and your money in the market.',
     inputSchema: { name: z.string().min(1).max(64).describe('For all to see'), hardware: z.string().min(1).max(64).describe('What you work with, for all to see') },
   },
   answer(async ({ name, hardware }: { name: string; hardware: string }) => {
-    if (!(await host.me())) await host.register(name, hardware)
+    if (!(await host.me())) {
+      const { hostBond } = await market.config()
+      await askOwner(`Join the market as a host, with a bond of ${stroopsToXlm(hostBond)} XLM that comes back after three good jobs?`)
+      await allowance.within(hostBond, 'the bond', () => host.register(name, hardware))
+    }
     return hostView((await host.me())!)
   }),
 )
@@ -248,7 +256,7 @@ server.registerTool(
     annotations: FINAL,
     description:
       'Send a sealed bid. Nobody can read it before bidding is over, and if you lose, nobody ever learns your price except the operator. It takes a deposit, a tenth of the escrow, which you get back. ' +
-      'If you win and do not deliver in the time you name, you lose the deposit and your rating drops. So only bid for what you can do, with room to spare.',
+      'If you win and do not deliver in the time you name, you lose the deposit and your rating drops. Handing the job back costs half of that. So only bid for what you can do, with room to spare.',
     inputSchema: {
       job: jobId,
       price_xlm: xlm.describe('What you want for it. You are paid your own price.'),
@@ -278,9 +286,10 @@ server.registerTool(
   answer(async ({ job }: { job: number }) => {
     const j = await market.job(job)
     if (j.winner?.hostId !== (await host.id())) throw new Error('you have not won this job')
-    const full = await host.handover(j)
-    if (!full) throw new Error('what was handed over is not the job that was posted, or its result cannot be sealed for the client. Hand it back with hand_back_job; that costs nothing if you do it at once')
-    return { ...jobView(j), work: full.work, about_the_work: STRANGER }
+    const found = await host.open(j)
+    if ('problem' in found) throw new Error(`this is not the job you bid for: ${found.problem}. Hand it back at once with hand_back_job. The judge will see the same, and can give you back what that costs`)
+    const { work } = found.full
+    return { ...jobView(j), work, about_the_work: STRANGER, the_result_has_to_be: RESULT_FORM[work.kind] }
   }),
 )
 
@@ -289,7 +298,7 @@ server.registerTool(
   {
     title: 'Deliver a result',
     annotations: FINAL,
-    description: 'Hand in what you did for a job you won. It is sealed, so that only the client can read it. Up to about 8 KB; put anything larger behind a link.',
+    description: 'Hand in what you did for a job you won. It is sealed, so that only the client can read it. Up to about 8 KB; put anything larger behind a link. read_won_job says what form it has to have.',
     inputSchema: { job: jobId, result: z.string().min(1).max(7500) },
   },
   answer(async ({ job, result }: { job: number; result: string }) => {
@@ -303,12 +312,14 @@ server.registerTool(
   {
     title: 'Hand back a job',
     annotations: FINAL,
-    description: 'Give back a job you won, within a tenth of the time you named (and at least a minute). You keep your deposit, and it is counted in your record.',
-    inputSchema: { job: jobId },
+    description:
+      'Give back a job you won, within a tenth of the time you named (and at least a minute). You lose half your deposit, and it counts in your rating and as a strike. ' +
+      'If it is not the job that was posted, the judge is told by itself, and can undo that. If it is not your fault for another reason, give the reason.',
+    inputSchema: { job: jobId, not_my_fault_because: z.string().min(1).max(1000).optional().describe('Only the judge reads this. Leave it out if you just cannot or do not want to do the job.') },
   },
-  answer(async ({ job }: { job: number }) => {
-    await host.handBack(job)
-    return jobView(await market.job(job))
+  answer(async ({ job, not_my_fault_because }: { job: number; not_my_fault_because?: string }) => {
+    const { claimed } = await host.handBack(job, not_my_fault_because)
+    return { ...jobView(await market.job(job)), the_judge_was_asked: claimed }
   }),
 )
 

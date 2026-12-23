@@ -1,4 +1,4 @@
-import type { Work } from '@market/core'
+import type { Work } from './work.ts'
 
 /**
  * What a job shows of itself before it has a winner. A host has to know enough

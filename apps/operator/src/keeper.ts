@@ -1,4 +1,4 @@
-import { calls, JobWatch, roundTime, type Beacon, type Call, type Caller, type Job } from '@market/core'
+import { calls, isOver, JobWatch, roundTime, type Beacon, type Call, type Caller, type Job } from '@market/core'
 import { workOutAward, type Bench } from './award.ts'
 import { errText, type Log } from './util.ts'
 
@@ -14,6 +14,12 @@ export interface KeeperOptions extends Bench {
   log?: Log
   /** Milliseconds between looks at the market. Default 2000. */
   pollMs?: number
+  /**
+   * Steps to take at the same time. Default 4. They all go through one account,
+   * which has one transaction in a ledger, so more than a few would only stand
+   * in line there, where a job that matters more could not go past them.
+   */
+  atOnce?: number
 }
 
 /**
@@ -22,10 +28,16 @@ export interface KeeperOptions extends Bench {
  *
  * It keeps nothing of its own. Whatever it needs is in the contract, so it can
  * stop at any moment, and start again anywhere with the operator's key.
+ *
+ * If more is due than it gets done, awards go first, and `inTurn` says which.
+ * So somebody who posts a great many small jobs pays for each of them, and does
+ * not hold up the others.
  */
 export class Keeper {
   private readonly watch: JobWatch
   private busy = new Set<number>()
+  /** Steps begun so far. */
+  private turn = 0
   private failed = new Map<number, { times: number; until: number }>()
   private timer?: NodeJS.Timeout
   private readonly log: Log
@@ -58,29 +70,38 @@ export class Keeper {
   /** Read what is new, and take the steps that are due. */
   async look(): Promise<void> {
     const { jobs } = this.watch
-    const isDue = (job: Job) => Date.now() / 1000 >= nextStepAt(job, this.opts.beacon)
     // A job whose step is being taken is about to change, and is read again after that.
-    await this.watch.look({ close: isDue, skip: (id) => this.busy.has(id) })
+    await this.watch.look({ skip: (id) => this.busy.has(id) })
     for (const id of this.failed.keys()) if (!jobs.has(id)) this.failed.delete(id)
-    for (const job of jobs.values()) {
-      if (!isDue(job) || this.busy.has(job.id) || Date.now() / 1000 < (this.failed.get(job.id)?.until ?? 0)) continue
-      this.busy.add(job.id)
-      void this.step(job).finally(() => this.busy.delete(job.id))
+    let ready = [...jobs.values()].filter((job) => this.isDue(job) && !this.busy.has(job.id) && Date.now() / 1000 >= (this.failed.get(job.id)?.until ?? 0))
+    while (ready.length > 0 && this.busy.size < (this.opts.atOnce ?? 4)) {
+      const { id } = inTurn(ready, this.turn++)
+      ready = ready.filter((job) => job.id !== id)
+      this.busy.add(id)
+      void this.step(id).finally(() => this.busy.delete(id))
     }
   }
 
-  private async step(job: Job): Promise<void> {
+  private isDue(job: Job): boolean {
+    return Date.now() / 1000 >= nextStepAt(job, this.opts.beacon)
+  }
+
+  private async step(id: number): Promise<void> {
     const { market, caller } = this.opts
     try {
+      // What was seen of it may be from a while ago.
+      const job = await market.job(id)
+      this.watch.note(job)
+      if (isOver(job.state) || !this.isDue(job)) return
       const { call, why } = await this.next(job)
       const { hash } = await market.send(caller, call)
-      this.failed.delete(job.id)
-      this.log(`job ${job.id}: ${why} (${hash})`)
-      this.watch.note(await market.job(job.id))
+      this.failed.delete(id)
+      this.log(`job ${id}: ${why} (${hash})`)
+      this.watch.note(await market.job(id))
     } catch (e) {
-      const times = (this.failed.get(job.id)?.times ?? 0) + 1
-      this.failed.set(job.id, { times, until: Date.now() / 1000 + Math.min(60, 2 ** times) })
-      this.log(`job ${job.id}: trying again, as this failed: ${errText(e)}`)
+      const times = (this.failed.get(id)?.times ?? 0) + 1
+      this.failed.set(id, { times, until: Date.now() / 1000 + Math.min(60, 2 ** times) })
+      this.log(`job ${id}: trying again, as this failed: ${errText(e)}`)
     }
   }
 
@@ -113,6 +134,22 @@ export class Keeper {
     const why = winner === undefined ? 'no bid is within the limits' : `host ${job.bids[winner].hostId} wins out of ${job.bids.length}`
     return { call: calls.award(job.id, outcome), why }
   }
+}
+
+/**
+ * Which of the jobs that are due comes next. Awards do: only the operator can
+ * make them, and there is a time after which it cannot. Everything else can wait
+ * a little, and anyone else can do it.
+ *
+ * Every other turn goes to the job with the most money in it, and the turn in
+ * between to the one that has waited longest. So neither a great many small jobs
+ * nor a few large ones can keep all the others from their turn.
+ */
+export function inTurn(due: Job[], turn: number): Job {
+  const isAward = (j: Job) => j.state === 'rematch' || (j.state === 'open' && j.bids.length > 0)
+  const byMoney = (a: Job, b: Job) => (a.terms.lock === b.terms.lock ? 0 : a.terms.lock > b.terms.lock ? -1 : 1)
+  const byWait = (a: Job, b: Job) => a.terms.closesAt - b.terms.closesAt || a.id - b.id
+  return due.reduce((a, b) => ((Number(isAward(b)) - Number(isAward(a)) || (turn % 2 === 0 ? byMoney(a, b) : 0) || byWait(a, b)) > 0 ? b : a))
 }
 
 /** When a job needs the operator next, if nobody else does anything before then (unix seconds). */

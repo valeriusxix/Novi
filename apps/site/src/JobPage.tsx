@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BEACON, CLIENT, isOver, roundTime, score, xlmToStroops, type FullJob, type Job, type Offer } from '@market/core'
+import { BEACON, CLIENT, isOver, RESULT_FORM, roundTime, score, WORK_KINDS, xlmToStroops, type Job, type Offer, type WorkKind } from '@market/core'
 import { checkLeftOut } from '@market/sdk'
 import { bid, me, useAct } from './account.ts'
 import { isLive, jobSteps, market, useJob, useLive, type Step } from './chain.ts'
@@ -120,7 +120,7 @@ function BidForm({ j, again }: { j: Job; again: () => void }) {
   const [standby, setStandby] = useState<'yes' | 'no'>('yes')
   const { busy, error, act } = useAct()
   const offer = readOffer(price, minutes)
-  const wrong = offer && offer.time > j.terms.maxTime ? `The client allows ${span(j.terms.maxTime)} at most.` : offer && offer.price > j.terms.lock ? 'That is more than there is in escrow, so it cannot be within the budget.' : undefined
+  const wrong = offer && offer.time > j.terms.maxTime ? `The client allows ${span(j.terms.maxTime)} at most.` : offer && offer.price > j.escrow ? 'That is more than there is in escrow, so it cannot be within the budget.' : undefined
   return (
     <form
       onSubmit={(e) => {
@@ -151,7 +151,7 @@ function BidForm({ j, again }: { j: Job; again: () => void }) {
         )}
       </fieldset>
       <p className="fine">
-        A deposit of {xlm(j.deposit)} goes with it, and comes back to you. If you win and miss the time you named, you lose it.
+        A deposit of {xlm(j.deposit)} goes with it, and comes back to you. If you win and miss the time you named, you lose it. To hand the job back once you have won costs half of it.
       </p>
       {(wrong || error) && <p className="error">{wrong ?? sentence(error!)}</p>}
       <button className="button" disabled={busy !== undefined || !offer || !!wrong}>
@@ -179,7 +179,14 @@ function AsHost({ j, now, slot, hostId, again }: { j: Job; now: number; slot: nu
     </p>
   )
   if (j.state === 'open') return <Panel title="Your bid is in">{asked}</Panel>
-  if (j.bids[slot].tried) return <Panel title="You gave this job up">{asked}</Panel>
+  if (j.bids[slot].tried) {
+    return (
+      <Panel title="You gave this job up">
+        {asked}
+        {j.bids[slot].claims && <p>You said that this was not your fault. The judge can give you back what it cost, within a week.</p>}
+      </Panel>
+    )
+  }
   if (j.state === 'working' && won) return <DoTheWork j={j} now={now} again={again} />
   const title = won ? { delivered: 'You delivered. The client looks at it now', paid: 'You were paid', disputed: 'The client rejected it, and the judge decides', refunded: 'The judge sided with the client', undecided: 'The judge did not decide in time' }[j.state as string] : undefined
   const waiting = !isOver(j.state) && j.bids[slot].standby && j.state !== 'delivered' && j.state !== 'disputed'
@@ -193,14 +200,18 @@ function AsHost({ j, now, slot, hostId, again }: { j: Job; now: number; slot: nu
 }
 
 function DoTheWork({ j, now, again }: { j: Job; now: number; again: () => void }) {
-  const { data: full, failed } = useLive<FullJob | null>(async () => (await me.hostIfAny()!.handover(j)) ?? null, () => 60_000, j.startedAt)
+  const { data: found, failed } = useLive(() => me.hostIfAny()!.open(j), () => 60_000, j.startedAt)
   const [text, setText] = useState('')
+  const [why, setWhy] = useState<string>()
   const { busy, error, act } = useAct()
   const left = (j.dueAt ?? 0) - now
   const canHandBack = now < (j.startedAt ?? 0) + Math.max(60, j.winner!.time / 10)
+  const problem = found && 'problem' in found ? found.problem : undefined
+  const work = found && 'full' in found ? found.full.work : undefined
+  const kind = WORK_KINDS.find((k): k is WorkKind => k === j.terms.kind) ?? 'custom'
   return (
     <Panel title="You won. This is the job">
-      {full ? <pre>{full.work.kind === 'custom' ? full.work.text : JSON.stringify(full.work, null, 2)}</pre> : <p>{full === null ? 'What was handed over is not the job that was posted. Hand it back, it costs you nothing.' : failed ? 'The job could not be read just now. This page keeps trying.' : 'Opening it…'}</p>}
+      {work ? <pre>{work.kind === 'custom' ? work.text : JSON.stringify(work, null, 2)}</pre> : <p>{problem ? `This is not the job you bid for: ${problem}. Hand it back. The judge will see the same, and can give you back what that costs.` : failed ? 'The job could not be read just now. This page keeps trying.' : 'Opening it…'}</p>}
       <p>
         {left > 0 ? (
           <>
@@ -217,9 +228,14 @@ function DoTheWork({ j, now, again }: { j: Job; now: number; again: () => void }
         }}
       >
         <fieldset disabled={busy !== undefined || left <= 0}>
-          <Field label="Your result" hint="Only the client can read it. Put anything larger than a page behind a link">
+          <Field label="Your result" hint={kind === 'custom' ? 'Only the client can read it. Put anything larger than a page behind a link' : `Write ${RESULT_FORM[kind]}. Only the client can read it`}>
             <textarea rows={6} maxLength={7000} value={text} onChange={(e) => setText(e.target.value)} />
           </Field>
+          {canHandBack && why !== undefined && (
+            <Field label="Why it is not your fault, if it is not" hint={`Handing it back costs ${xlm(j.deposit / 2n)} and counts in your record. If you write something here, the judge reads it and can undo that`}>
+              <textarea rows={2} maxLength={1000} value={why} onChange={(e) => setWhy(e.target.value)} />
+            </Field>
+          )}
         </fieldset>
         {error && <p className="error">{sentence(error)}</p>}
         <div className="actions">
@@ -227,8 +243,8 @@ function DoTheWork({ j, now, again }: { j: Job; now: number; again: () => void }
             {busy === 'deliver' ? 'Sealing and delivering it' : 'Deliver it'}
           </button>
           {canHandBack && (
-            <button type="button" className="button second" disabled={busy !== undefined} onClick={() => void act('back', () => me.hostIfAny()!.handBack(j.id)).then(again)}>
-              {busy === 'back' ? 'Handing it back' : 'Hand it back'}
+            <button type="button" className="button second" disabled={busy !== undefined} onClick={() => (why === undefined ? setWhy('') : void act('back', () => me.hostIfAny()!.handBack(j.id, why.trim() || undefined)).then(again))}>
+              {busy === 'back' ? 'Handing it back' : why === undefined ? 'Hand it back' : `Hand it back for ${xlm(j.deposit / 2n)}`}
             </button>
           )}
         </div>
@@ -279,7 +295,7 @@ function AsClient({ j, now, again }: { j: Job; now: number; again: () => void })
     case 'no-winner':
     case 'cancelled':
     case 'missed':
-      return <Panel title="Your money is back"><p>{j.state === 'no-winner' ? 'Every bid was over the budget or too slow.' : j.state === 'missed' ? 'The host missed its deadline, and nobody else stood by.' : 'The job was called off.'} You can post it again.</p></Panel>
+      return <Panel title="Your money is back"><p>{j.state === 'no-winner' ? 'Every bid was over the budget or too slow.' : j.state === 'missed' ? 'The host let the job down, and nobody else stood by.' : 'The job was called off.'} What it cost to post is all that does not come back. You can post it again.</p></Panel>
     default:
       return null
   }
@@ -324,12 +340,12 @@ function Look({ j, again }: { j: Job; again: () => void }) {
           <button className="button" disabled={busy !== undefined}>
             {busy === 'approve' ? 'Paying the host' : `Approve and pay ${xlm(j.escrow)}`}
           </button>
-          {!disputed && mine && (
+          {!disputed && (
             <button
               type="button"
               className="button second"
               disabled={busy !== undefined || reason?.trim() === ''}
-              onClick={() => (reason === undefined ? setReason('') : void act('reject', () => client.reject(j, reason.trim(), mine.full)).then(again))}
+              onClick={() => (reason === undefined ? setReason('') : void act('reject', () => client.reject(j, reason.trim(), mine?.full)).then(again))}
             >
               {busy === 'reject' ? 'Sending it to the judge' : reason === undefined ? 'Reject it' : 'Send it to the judge'}
             </button>
@@ -392,7 +408,8 @@ const SAY: Record<string, (s: Step) => string> = {
   bid_sealed: (s) => `Host ${s.hostId} sends a sealed bid`,
   bid_unreadable: (s) => `The operator shows why host ${s.hostId}’s bid could not be opened`,
   job_awarded: (s) => `Host ${s.hostId} wins, and the contract checks the proof`,
-  host_let_down: (s) => (BigInt(String(s.data.lost)) > 0n ? `Host ${s.hostId} misses its deadline and loses ${xlm(s.data.lost as bigint)}` : `Host ${s.hostId} hands the job back`),
+  host_let_down: (s) => `Host ${s.hostId} ${s.data.handed_back ? 'hands the job back' : 'misses its deadline'} and loses ${xlm(s.data.lost as bigint)}`,
+  claim_answered: (s) => (BigInt(String(s.data.back)) > 0n ? `The judge gives host ${s.hostId} back ${xlm(s.data.back as bigint)}, as it was right to hand the job back` : `The judge does not give host ${s.hostId} back what handing the job back cost`),
   result_delivered: (s) => `Host ${s.hostId} delivers a sealed result`,
   result_rejected: () => 'The client rejects the result',
   job_ended: (s) => `${ENDS[Number(s.data.how)] ?? 'It ends'}${Number(s.data.stars) ? `, with ${count(Number(s.data.stars), 'star')}` : ''}`,

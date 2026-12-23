@@ -10,7 +10,8 @@
  *   PORT                         default 8787
  *   MARKET_PUBLIC                yes to listen for everyone and not for this machine only (default on Railway)
  *   MARKET_SPONSORS              accounts that pay fees, so calls that can be sent at once (default 5)
- *   MARKET_FEES_PER_DAY          the most they spend in a day, in XLM (default 50)
+ *   MARKET_FEES_PER_DAY          the most they spend in a day, in XLM (default 50), restarts or not
+ *   MARKET_HORIZON_URL           where to see what they spent before a restart (default: the public testnet one)
  *   MARKET_CLIENT_IP_HEADER      behind a proxy, the header in which the proxy puts the client's address
  *                                (default on Railway: x-real-ip, which its proxy sets)
  *   MARKET_REQUESTS_PER_SECOND   requests a second one address may send (default 20)
@@ -18,7 +19,8 @@
  *   MARKET_CALLS_PER_ACCOUNT     and for one account (default 12)
  *
  * The three secrets have nothing to do with each other, so that each can be
- * replaced by itself. It keeps nothing on disk: everything is in the contract.
+ * replaced by itself. It keeps nothing on disk: everything is in the contract,
+ * or in the history of its accounts.
  */
 import type { Server } from 'node:http'
 import { Keypair } from '@stellar/stellar-sdk'
@@ -27,6 +29,7 @@ import { Prover } from '@market/prover'
 import { Desk } from './desk.ts'
 import { operatorHttp } from './http.ts'
 import { Keeper } from './keeper.ts'
+import { feesToday, runningOut } from './ledger.ts'
 import { Sponsors, sponsorsOf } from './sponsor.ts'
 import { Till } from './till.ts'
 import { errText } from './util.ts'
@@ -41,7 +44,7 @@ const beacon = new Beacon()
 await checkMarket(market, key, sealKey, beacon)
 
 const accounts = sponsorsOf(secret('MARKET_SPONSOR_SECRET'), envInt('MARKET_SPONSORS', 5, { min: 1, max: 50 }))
-const sponsors = new Sponsors({ accounts, feesPerDay: Number(xlmToStroops(envOr('MARKET_FEES_PER_DAY', '50'))) })
+const sponsors = new Sponsors({ accounts, feesPerDay: Number(xlmToStroops(envOr('MARKET_FEES_PER_DAY', '50'))), spentBefore: () => feesToday(accounts.map((k) => k.publicKey())) })
 const caller = new KeyCaller(key)
 const keeper = new Keeper({ market, caller, sealKey, beacon, prover: new Prover() })
 const http = operatorHttp({
@@ -63,6 +66,21 @@ const stay = () =>
   )
 void stay()
 setInterval(stay, 12 * 3_600_000).unref()
+const learn = (): Promise<unknown> =>
+  sponsors.learn().catch((e) => {
+    console.error(`not known yet what was spent on fees today, so only urgent calls are paid for: ${errText(e)}`)
+    setTimeout(learn, 30_000).unref()
+  })
+await learn()
+const purses = [
+  { name: 'the operator', address: key.publicKey(), least: xlmToStroops('50') },
+  ...accounts.map((k, i) => ({ name: `account ${i + 1} that pays fees`, address: k.publicKey(), least: xlmToStroops('20') })),
+]
+const lookAtPurses = async () => {
+  for (const warning of await runningOut(market.server, purses)) console.error(`WARNING: ${warning}`)
+}
+void lookAtPurses()
+setInterval(lookAtPurses, 15 * 60_000).unref()
 const port = envInt('PORT', 8787, { min: 1, max: 65_535 })
 const address = envFlag('MARKET_PUBLIC', onRailway) ? '0.0.0.0' : '127.0.0.1'
 await new Promise<void>((resolve, reject) => {

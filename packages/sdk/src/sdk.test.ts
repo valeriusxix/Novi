@@ -1,20 +1,38 @@
 import { Address, Keypair, nativeToScVal, xdr, type rpc } from '@stellar/stellar-sdk'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { budgetTag, CLIENT, detailsHash, KeyCaller, openJob, openOffer, sealHandover, sealKeyFrom, signsTransfer, SponsoredCaller, XLM_SAC_TESTNET, type Work } from '@market/core'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { budgetTag, CLIENT, coreSecondsIn, detailsHash, KeyCaller, openComplaint, openJob, openOffer, sealHandover, sealKeyFrom, signsTransfer, SponsoredCaller, summarize, TxRejectedError, XLM_SAC_TESTNET, type SignedCall, type Work } from '@market/core'
 import { FakeMarket } from '@market/core/testing'
-import { checkLeftOut, coreSecondsIn, HostClient, MarketClient, OperatorError, roundLock, sponsoredBy, summarize } from './index.ts'
+import { checkLeftOut, HostClient, lockFor, MarketClient, OperatorError, sponsoredBy } from './index.ts'
+import { postOverX402 } from './x402.ts'
 
 const xlm = 10_000_000n
 const work: Work = { kind: 'custom', text: 'Name the largest moon of Saturn.' }
 
 describe('what a posting gives away', () => {
-  it('locks a round sum with room above the budget, and the same one for many budgets', () => {
+  const config = { minLock: xlm, postFee: xlm / 10n }
+
+  it('locks a round sum with room above the budget and the price of posting', () => {
     for (const budget of [1n, 7n, 3n * xlm, 41_234_567n, 990n * xlm]) {
-      const lock = roundLock(budget)
-      expect(lock * 5n).toBeGreaterThanOrEqual(budget * 6n)
-      expect(String(lock)).toMatch(/^[125]0+$/)
+      for (const larger of [false, true]) {
+        const lock = lockFor(budget, config, { larger })
+        expect(lock * 5n).toBeGreaterThanOrEqual(budget * 6n)
+        expect(lock - config.postFee).toBeGreaterThanOrEqual(budget)
+        expect(lock).toBeGreaterThanOrEqual(config.minLock)
+        expect(String(lock)).toMatch(/^[125]0+$/)
+      }
     }
-    expect(new Set([20n, 25n, 30n, 41n].map((n) => roundLock((n * xlm) / 10n)))).toEqual(new Set([5n * xlm]))
+    expect(lockFor(3n * xlm, config, { larger: true, most: 9n * xlm })).toBe(5n * xlm) // the most that its owner allows
+    expect(lockFor(xlm, { minLock: 1n, postFee: 40n * xlm }, { larger: false })).toBe(50n * xlm)
+  })
+
+  it('locks the same sum for budgets that are far apart, as chance decides', () => {
+    const drawn = new Set(Array.from({ length: 200 }, () => lockFor(3n * xlm, config)))
+    expect(drawn).toEqual(new Set([5n * xlm, 10n * xlm]))
+    for (const seen of [10n * xlm, 20n * xlm, 50n * xlm]) {
+      const behind = []
+      for (let budget = xlm / 2n; budget < seen; budget += xlm / 10n) if ([false, true].some((larger) => lockFor(budget, config, { larger }) === seen)) behind.push(Number(budget))
+      expect(Math.max(...behind) / Math.min(...behind), String(seen)).toBeGreaterThan(3.9)
+    }
   })
 
   it('says the kind and the rough size of the work, and hosts can read it', () => {
@@ -33,7 +51,7 @@ describe('a client', () => {
     const client = new MarketClient({ market: market.contract, key: Keypair.random(), beacon: market.beacon.info() })
     const { id, full } = await client.post({ work, summary: 'A question', budget: 3n * xlm, window: 60 })
     const job = await market.job(id)
-    expect(job.terms).toMatchObject({ summary: 'A question', lock: 5n * xlm, weights: { price: 50, rating: 30, time: 20 }, fallback: true })
+    expect(job.terms).toMatchObject({ summary: 'A question', lock: expect.toSatisfy((lock: bigint) => lock === 5n * xlm || lock === 10n * xlm), minRating: 0, weights: { price: 50, rating: 30, time: 20 }, fallback: true })
 
     const operator = market.operatorSeal
     const sealed = { commitment: job.terms.budget, box: (await market.sealed(id, CLIENT))! }
@@ -50,7 +68,8 @@ describe('a client', () => {
     const market = new FakeMarket()
     const client = new MarketClient({ market: market.contract, key: Keypair.random() })
     await expect(client.post({ work, budget: 0n })).rejects.toThrow(/more than nothing/)
-    await expect(client.post({ work, budget: 5n, lock: 4n })).rejects.toThrow(/cover the budget/)
+    await expect(client.post({ work, budget: 50n, lock: 50n })).rejects.toThrow(/cover the budget and the 0.0000001 XLM that posting costs/)
+    await expect(client.post({ work: { kind: 'custom', text: '月'.repeat(2000) }, budget: 5n })).rejects.toThrow(/bytes/)
     await expect(client.post({ work: { kind: 'primes', n: 1 }, budget: 5n })).rejects.toThrow(/whole number/)
     expect(market.sent).toEqual([])
   })
@@ -66,6 +85,90 @@ describe('a client', () => {
     const job = await market.job(id)
     expect(await client.result(job)).toEqual({ output: { answer: 'Titan' } })
     expect(await new MarketClient({ market: market.contract, key: Keypair.random() }).result(job)).toBeUndefined()
+  })
+})
+
+describe('a posting whose answer gets lost', () => {
+  let market: FakeMarket
+  let client: MarketClient
+  beforeEach(() => {
+    market = new FakeMarket()
+    client = new MarketClient({ market: market.contract, key: Keypair.random(), beacon: market.beacon.info() })
+  })
+  afterEach(() => vi.useRealTimers())
+
+  it('is found in the market, so that nobody pays twice', async () => {
+    await client.post({ work, budget: xlm })
+    market.loseNext = new Error('socket hang up')
+    const { id, full } = await client.post({ work, budget: xlm })
+    expect(id).toBe(1)
+    expect((await market.job(id)).terms.details).toEqual(detailsHash(full))
+    expect(market.calls).toEqual(['post', 'post'])
+  })
+
+  it('is over at once if it was refused, and otherwise says that nobody knows', async () => {
+    for (const no of [new TxRejectedError('it has no money'), new OperatorError(409, 'the market refused')]) {
+      market.failNext = no
+      await expect(client.post({ work, budget: xlm })).rejects.toBe(no)
+    }
+    vi.useFakeTimers()
+    for (const maybe of [new Error('socket hang up'), new OperatorError(502, 'the operator does not know')]) {
+      market.failNext = maybe
+      const outcome = client.post({ work, budget: xlm }).catch((e: Error) => e.message)
+      await vi.advanceTimersByTimeAsync(40_000)
+      expect(await outcome).toMatch(/not certain whether the job was posted.*before you post it again/)
+    }
+    expect(market.calls).toEqual([])
+  })
+
+  it('over x402 goes by the market, and not by what the operator says it did', async () => {
+    Object.assign(market.contract, { server: { getLatestLedger: async () => ({ sequence: 100 }) } })
+    let honest = true
+    const operator = async (_: unknown, init?: RequestInit) => {
+      const call = JSON.parse(String(init?.body)) as SignedCall
+      if (honest) await market.send({ address: 'operator' }, { fn: call.fn, args: call.args.map((v) => xdr.ScVal.fromXdr(v, 'base64')) })
+      return Response.json({ job: 99, hash: 'made up' })
+    }
+    const opts = { operator: 'https://operator.example', fetch: operator as typeof fetch }
+    expect((await postOverX402(client, { work, budget: xlm }, opts)).id).toBe(0)
+    honest = false
+    vi.useFakeTimers()
+    const outcome = postOverX402(client, { work, budget: xlm }, opts).catch((e: Error) => e.message)
+    await vi.advanceTimersByTimeAsync(40_000)
+    expect(await outcome).toMatch(/not certain/)
+  })
+})
+
+describe('a client that rejects a result', () => {
+  it('needs no copy of the job, and is not misled by a wrong one', async () => {
+    const market = new FakeMarket()
+    const key = Keypair.random()
+    const beacon = market.beacon.info()
+    const { id, full } = await new MarketClient({ market: market.contract, key, beacon }).post({ work, budget: xlm })
+    const other = await new MarketClient({ market: market.contract, key, beacon }).post({ work: { kind: 'custom', text: 'Another job' }, budget: xlm })
+    const job = await market.job(id)
+
+    // The same account on another machine, which has nothing but its key.
+    const client = new MarketClient({ market: market.contract, key, beacon })
+    expect(await client.full(job)).toEqual(full)
+    expect(await new MarketClient({ market: market.contract, key: Keypair.random(), beacon }).full(job)).toBeUndefined()
+    for (const kept of [undefined, full, other.full]) {
+      await client.reject(job, 'It is wrong', kept)
+      const said = openComplaint((await market.paper(id, 'complaint'))!, market.tag(id), market.judgeSeal)
+      expect(said).toEqual({ reason: 'It is wrong', job: full, replySecret: client.replyKey(job.terms.details).secret.toString(16) })
+    }
+    market.setPaper(id, 'job', undefined)
+    await expect(client.reject(job, 'It is wrong')).rejects.toThrow('without it the judge cannot decide')
+  })
+
+  it('seals what it says for the judge that the job was posted with', async () => {
+    const market = new FakeMarket()
+    const client = new MarketClient({ market: market.contract, key: Keypair.random(), beacon: market.beacon.info() })
+    const then = market.judgeSeal
+    const { id } = await client.post({ work, budget: xlm })
+    market.judgeSeal = new FakeMarket().judgeSeal
+    await client.reject(await market.job(id), 'It is wrong')
+    expect(openComplaint((await market.paper(id, 'complaint'))!, market.tag(id), then)?.reason).toBe('It is wrong')
   })
 })
 
@@ -92,6 +195,64 @@ describe('a host', () => {
     market.setPaper(id, 'handover', sealHandover(full, market.tag(id), host.boxKey.publicKey))
     expect(await host.handover({ ...real, terms: { ...real.terms, details: detailsHash(full) } })).toEqual(full)
     expect(await host.handover({ ...job, terms: { ...job.terms, details: detailsHash(full) } })).toBeUndefined()
+  })
+
+  /** Our host wins a job of this kind, and is handed it. */
+  async function win(asked: Work): Promise<{ job: Awaited<ReturnType<FakeMarket['job']>>; client: MarketClient }> {
+    const client = new MarketClient({ market: market.contract, key: Keypair.random(), beacon: market.beacon.info() })
+    const posted = await client.post({ work: asked, summary: asked.kind === 'custom' ? 'Some work' : undefined, budget: xlm })
+    await host.bid(await market.job(posted.id), { price: 1n, time: 60 })
+    market.set(posted.id, 'working', { winner: 0 })
+    market.setPaper(posted.id, 'handover', sealHandover(posted.full, market.tag(posted.id), host.boxKey.publicKey))
+    return { job: await market.job(posted.id), client }
+  }
+
+  it('delivers a result in the form that the judge compares, or is told before it costs anything', async () => {
+    const primes = await win({ kind: 'primes', n: 1000 })
+    for (const no of ['I counted 168', '', { n: 5, primes: 3 }]) await expect(host.deliver(primes.job, no)).rejects.toThrow('It has to be the number of primes')
+    expect(market.calls).not.toContain('deliver')
+    await host.deliver(primes.job, ' 168 ')
+    expect(await primes.client.result(await market.job(primes.job.id))).toEqual({ output: { n: 1000, primes: 168 } })
+    const words = await win(work)
+    await expect(host.deliver(words.job, 'x'.repeat(9000))).rejects.toThrow('behind a link')
+    await host.deliver(words.job, 'Titan')
+    expect(await words.client.result(await market.job(words.job.id))).toEqual({ output: 'Titan' })
+  })
+
+  it('pays to hand a job back, and asks the judge only if it has something to say', async () => {
+    const fair = (await win(work)).job
+    expect(await host.handBack(fair.id)).toMatchObject({ claimed: false })
+    expect(market.sent.at(-1)).toMatchObject({ fn: 'hand_back', args: [fair.id, null] })
+    const reason = (await win(work)).job
+    expect(await host.handBack(reason.id, 'It is not what it said')).toMatchObject({ claimed: true })
+    const wrong = (await win(work)).job
+    market.setPaper(wrong.id, 'handover', new Uint8Array(100))
+    expect(await host.open(wrong)).toEqual({ problem: 'what was handed over does not open, or is no job' })
+    expect(await host.handBack(wrong.id)).toMatchObject({ claimed: true })
+    expect(await market.claim(wrong.id, 0)).toMatchObject({ handover: new Uint8Array(100) })
+  })
+
+  it('looks again for a job that is not there yet, before it hands it back at a price', async () => {
+    const { job } = await win(work)
+    const letter = (await market.paper(job.id, 'handover'))!
+    let asked = 0
+    market.paper = async () => (++asked < 3 ? undefined : letter)
+    vi.useFakeTimers()
+    try {
+      const found = host.open(job)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(await found).toMatchObject({ full: { work } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('puts up the bond that the market asks for, and signs for no more', async () => {
+    market.hostBond = 77n
+    const send = vi.spyOn(market, 'send')
+    const another = new HostClient({ market: market.contract, key: Keypair.random(), beacon: market.beacon.info() })
+    await another.register('Another', 'A desk')
+    expect(send.mock.calls[0][1]).toMatchObject({ fn: 'register', pays: 77n })
   })
 
   it('can check whether the operator had a reason to leave a bid out', async () => {
@@ -142,22 +303,37 @@ describe('paying over x402', () => {
 })
 
 describe('calls that the operator sends', () => {
-  it('are sent by the account itself when the operator has no room, and only then', async () => {
-    const theirs = vi.spyOn(SponsoredCaller.prototype, 'call')
-    const own = vi.spyOn(KeyCaller.prototype, 'call').mockResolvedValue({ hash: 'own' })
-    const call = () => sponsoredBy('https://operator.example', Keypair.random()).call({} as rpc.Server, 'C', { fn: 'deliver', args: [] })
+  const server = { getLatestLedger: async () => ({ sequence: 100 }), simulateTransaction: async () => ({}) } as unknown as rpc.Server
+  const signed: SignedCall = { fn: 'deliver', args: [], auth: ['a signature'] }
+  /** What the operator answers, and what became of the call when the account sent it itself. */
+  async function outcome(status: number, own: () => Promise<{ hash: string }>) {
+    vi.spyOn(SponsoredCaller.prototype, 'call').mockImplementation(function (this: SponsoredCaller) {
+      return (this as unknown as { pass: (c: SignedCall, s: rpc.Server, id: string) => Promise<{ hash: string }> }).pass(signed, server, 'C')
+    })
+    const sendSigned = vi.spyOn(KeyCaller.prototype, 'sendSigned').mockImplementation(own)
+    const anotherCall = vi.spyOn(KeyCaller.prototype, 'call')
+    const fetchImpl = (async () => Response.json(status === 200 ? { hash: 'theirs' } : { error: `the operator says ${status}` }, { status })) as typeof fetch
     try {
-      theirs.mockResolvedValue({ hash: 'theirs' })
-      expect((await call()).hash).toBe('theirs')
-      theirs.mockRejectedValue(new OperatorError(409, 'the market refused: it is too late'))
-      await expect(call()).rejects.toThrow('too late')
-      expect(own).not.toHaveBeenCalled()
-      theirs.mockRejectedValue(new OperatorError(503, 'too many calls are waiting'))
-      expect((await call()).hash).toBe('own')
-      own.mockRejectedValue(new Error('there is no such account'))
-      await expect(call()).rejects.toThrow('too many calls are waiting')
+      const said = await sponsoredBy('https://operator.example', Keypair.random(), fetchImpl).call(server, 'C', { fn: 'deliver', args: [] }).then((r) => r.hash, (e: Error) => e.message)
+      // What the account sends is the very call that it had signed for the operator. A signature counts once, so it cannot happen twice.
+      expect(anotherCall).not.toHaveBeenCalled()
+      for (const [, , call] of sendSigned.mock.calls) expect(call).toBe(signed)
+      return { said, own: sendSigned.mock.calls.length }
     } finally {
       vi.restoreAllMocks()
     }
+  }
+
+  it('are sent by the account itself when the operator has no room, and only then', async () => {
+    const own = async () => ({ hash: 'own' })
+    expect(await outcome(200, own)).toEqual({ said: 'theirs', own: 0 })
+    for (const status of [400, 409, 500, 502]) expect(await outcome(status, own)).toEqual({ said: `the operator says ${status}`, own: 0 })
+    for (const status of [429, 503]) expect(await outcome(status, own)).toEqual({ said: 'own', own: 1 })
+  })
+
+  it('happen once, also if the operator sent one after it said that it would not', async () => {
+    const { said } = await outcome(503, async () => Promise.reject(new Error('HostError: Error(Auth, ExistingValue)')))
+    expect(said).toContain('sent this after all')
+    expect((await outcome(503, async () => Promise.reject(new Error('there is no such account')))).said).toBe('the operator says 503')
   })
 })

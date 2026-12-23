@@ -2,13 +2,19 @@ name: Go live
 
 # Puts the public testnet demo online on Railway: a new market with its operator, a
 # stand-in judge and five demo hosts, as three services that each have their own keys.
-# Needs one repository secret, RAILWAY_TOKEN: a project token of a Railway project whose only
-# service deploys this repository (the other two are added here). Every run makes a new market with
-# new keys, so afterwards the site has to be pointed at it (the last lines of the log say how).
+# Every run makes a new market with new keys, so afterwards the site has to be pointed at it (the
+# last lines of the log say how).
+#
+# Needs one secret, RAILWAY_TOKEN: a project token of a Railway project whose only service deploys
+# this repository (the other two are added here). It can read and replace the keys of everything
+# that runs there, so it belongs to the environment "live" and not to the repository, where any
+# workflow on any branch could use it. In Settings > Environments, make "live", give it yourself as
+# a required reviewer and only the branch "main", and add the secret there.
 #
 # The admin of the market can replace its operator and its judge. That is the one key that is not
 # made here, so that it is neither lost with this run nor on any server: give the address of a
-# Stellar account whose secret only you have.
+# Stellar account whose secret only you have. That account then has to accept the market, by calling
+# accept_admin on it. Until it does, the market has no admin that anybody holds the key of.
 on:
   workflow_dispatch:
     inputs:
@@ -25,6 +31,8 @@ concurrency:
 
 jobs:
   live:
+    if: github.ref == 'refs/heads/main'
+    environment: live
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -46,7 +54,7 @@ jobs:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           MARKET_ADMIN: ${{ inputs.admin }}
         run: |
-          [ -n "$RAILWAY_TOKEN" ] || { echo "::error::Add the RAILWAY_TOKEN repository secret first."; exit 1; }
+          [ -n "$RAILWAY_TOKEN" ] || { echo "::error::Add the secret RAILWAY_TOKEN to the environment live first (see the top of this workflow)."; exit 1; }
           [[ "$MARKET_ADMIN" =~ ^G[A-Z2-7]{55}$ ]] || { echo "::error::The admin has to be the address of an account, which starts with a G."; exit 1; }
       - run: npm run build:contracts
       - run: npm run testnet:setup

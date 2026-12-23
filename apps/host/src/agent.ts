@@ -1,6 +1,6 @@
-import { isSealKey, JobWatch, refusal, stroopsToXlm, xlmToStroops, type Job, type Offer, type WorkKind } from '@market/core'
+import { coreSecondsIn, isSealKey, JobWatch, refusal, resultProblem, stroopsToXlm, xlmToStroops, type Job, type Offer, type WorkKind } from '@market/core'
 import { runWork } from '@market/runner'
-import { coreSecondsIn, summarize, type HostClient } from '@market/sdk'
+import type { HostClient } from '@market/sdk'
 import { priceWhenBusy, readPrices } from './prices.ts'
 
 export interface AgentOptions {
@@ -110,8 +110,8 @@ export class HostAgent {
   }
 
   /** What it would do a job for, or undefined if it would rather not. */
-  offer(job: Pick<Job, 'terms' | 'deposit'>): Offer | undefined {
-    const { terms, deposit } = job
+  offer(job: Pick<Job, 'terms' | 'deposit' | 'escrow'>): Offer | undefined {
+    const { terms, deposit, escrow } = job
     const { maxDeposit = xlmToStroops('5'), maxDepositRatio = 10 } = this.opts
     const kind = terms.kind as WorkKind
     const size = coreSecondsIn(terms.summary)
@@ -121,8 +121,8 @@ export class HostAgent {
     const time = OVERHEAD + Math.ceil(size * (this.opts.pace ?? 3))
     // A deposit is a tenth of what the client locks, so a client can ask for a big one with a small job.
     if (deposit > maxDeposit || deposit > ask * BigInt(maxDepositRatio)) return undefined
-    // More than the client has locked is more than its budget, whatever that is.
-    return ask <= terms.lock && time <= terms.maxTime ? { price: ask, time } : undefined
+    // More than there is in escrow is more than the client's budget, whatever that is.
+    return ask <= escrow && time <= terms.maxTime ? { price: ask, time } : undefined
   }
 
   private async consider(job: Job): Promise<void> {
@@ -147,10 +147,10 @@ export class HostAgent {
     const stop = new AbortController()
     this.working.set(job.id, stop)
     try {
-      const full = await host.handover(job)
-      // The kind and the size that the job named are what we priced. More than that is not what we agreed to.
-      if (!full || full.work.kind !== job.terms.kind) return void (await this.handBack(job, 'it is not the job that was posted'))
-      if ((summarize(full.work).coreSeconds ?? 0) > (coreSecondsIn(job.terms.summary) ?? 0)) return void (await this.handBack(job, 'it is more work than it said'))
+      const found = await host.open(job)
+      // The kind and the size that the job named are what we priced. Anything else is not what we agreed to.
+      if ('problem' in found) return void (await this.handBack(job, found.problem))
+      const { full } = found
       this.log(`won job ${job.id}, working on it`)
       let output: unknown
       try {
@@ -160,6 +160,8 @@ export class HostAgent {
         if (stop.signal.aborted) throw e
         return void (await this.handBack(job, errText(e)))
       }
+      const tooLong = resultProblem(output)
+      if (tooLong) return void (await this.handBack(job, tooLong))
       await this.untilDone(job, () => host.deliver(job, output))
       this.log(`delivered job ${job.id}`)
     } catch (e) {
@@ -170,9 +172,11 @@ export class HostAgent {
     }
   }
 
+  /** This costs half the deposit, which is less than to miss the deadline. If the job was not the one that was posted, the judge can give it back. */
   private async handBack(job: Job, why: string): Promise<void> {
     this.log(`handing job ${job.id} back: ${why}`)
-    await this.opts.host.handBack(job.id)
+    const { claimed } = await this.opts.host.handBack(job.id)
+    if (claimed) this.log(`job ${job.id}: the judge is asked for the ${stroopsToXlm(job.deposit / 2n)} XLM that this cost`)
   }
 
   /** Try again while there is time: a deposit is at stake, and the RPC may only be away for a moment. */

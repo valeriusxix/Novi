@@ -21,6 +21,8 @@ export class JobWatch {
   constructor(
     private readonly market: Pick<MarketContract, 'recent' | 'job'>,
     private readonly everyMs = 30_000,
+    /** Jobs to go on watching although they are over. */
+    private readonly keep: (job: Job) => boolean = () => false,
   ) {}
 
   /** Read what is new, and return it, with the jobs that are over by now. `skip`: jobs to leave as they are for now. */
@@ -52,7 +54,7 @@ export class JobWatch {
   }
 
   note(job: Job): void {
-    if (isOver(job.state)) this.jobs.delete(job.id)
+    if (isOver(job.state) && !this.keep(job)) this.jobs.delete(job.id)
     else this.jobs.set(job.id, job)
   }
 }

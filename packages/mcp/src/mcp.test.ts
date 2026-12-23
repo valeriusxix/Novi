@@ -72,6 +72,6 @@ describe('the server', () => {
     await agent.close()
     const those = (hint: 'readOnlyHint' | 'destructiveHint') => tools.filter((t) => t.annotations?.[hint]).map((t) => t.name).sort()
     expect(those('readOnlyHint')).toEqual(['job_status', 'list_jobs', 'read_won_job'])
-    expect(those('destructiveHint')).toEqual(['approve_result', 'bid', 'deliver_result', 'hand_back_job', 'post_job', 'reject_result'])
+    expect(those('destructiveHint')).toEqual(['approve_result', 'bid', 'deliver_result', 'hand_back_job', 'join_as_host', 'post_job', 'reject_result'])
   }, 20_000)
 })

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { MarketHost } from '@market/core'
 import { me, useAct } from './account.ts'
-import { useJobs, useLive } from './chain.ts'
+import { useConfig, useJobs, useLive } from './chain.ts'
 import { useNow } from './now.ts'
 import { YourBids } from './Yours.tsx'
 import { Fact, Facts, Field, OnChain, Rating } from './ui.tsx'
@@ -64,6 +64,7 @@ export function Join({ done }: { done: () => void }) {
   const [name, setName] = useState('')
   const [hardware, setHardware] = useState('')
   const { busy, error, act } = useAct()
+  const { data: config } = useConfig()
   return (
     <form
       className="join"
@@ -80,6 +81,7 @@ export function Join({ done }: { done: () => void }) {
           <input maxLength={60} value={hardware} onChange={(e) => setHardware(e.target.value)} />
         </Field>
       </fieldset>
+      <p className="fine">Joining takes a bond{config && ` of ${xlm(config.hostBond)}`}. It comes back after your first three good jobs, so that a bad record cannot be left behind for free.</p>
       {error && <p className="error">{sentence(error)}</p>}
       <button className="button" disabled={busy !== undefined || !name.trim() || !hardware.trim()}>
         {busy ? 'Joining' : 'Join as a host'}
@@ -101,10 +103,10 @@ function Profile({ host: h, again }: { host: MarketHost; again: () => void }) {
           <Rating of={h.rating} />
         </Fact>
         <Fact name="Record">
-          {count(h.done, 'job')} done, {h.missed} missed{h.strikes > 0 && `, ${count(h.strikes, 'strike')} out of three`}
+          {count(h.done, 'job')} done, {h.missed} missed, {h.handedBack} handed back{h.strikes > 0 && `, ${count(h.strikes, 'strike')} out of three`}
         </Fact>
         <Fact name="In the market">
-          {xlm(h.balance)} free, {xlm(h.locked)} locked as deposits
+          {xlm(h.balance)} free, {xlm(h.locked)} locked as deposits{h.bond > 0n && `, ${xlm(h.bond)} as a bond until you have three good jobs`}
           {h.balance > 0n && (
             <button className="text-button" disabled={busy !== undefined} onClick={() => void act('out', () => me.hostIfAny()!.withdraw(h.balance)).then(again)}>
               {busy ? 'Taking it out' : 'Take it out'}
@@ -113,7 +115,7 @@ function Profile({ host: h, again }: { host: MarketHost; again: () => void }) {
         </Fact>
         <Fact name="Earned">{xlm(h.earned)}</Fact>
       </Facts>
-      {out && <p className="error">Three missed deadlines: you cannot bid until {day(h.suspendedUntil)}.</p>}
+      {out && <p className="error">Three jobs let down: you cannot bid until {day(h.suspendedUntil)}.</p>}
       {error && <p className="error">{sentence(error)}</p>}
     </div>
   )

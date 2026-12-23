@@ -76,13 +76,19 @@ async function paid(path: string, body: unknown, payer: Keypair, expected: { pay
 
 /** Put up a job in one paid request. */
 export async function postOverX402(client: MarketClient, p: Posting, opts: X402Options): Promise<PostedJob & { payment?: Payment }> {
-  const { terms, budgetBox, sealedJob, full } = await client.prepare(p, PAID_DELAY)
+  const ready = await client.prepare(p, PAID_DELAY)
   const { market, key } = client
   const { token } = await market.config()
-  const body = await signCallUntried(market.server, key, market.id, calls.postPaid(key.publicKey(), terms, budgetBox, sealedJob))
-  const { data, payment } = await paid('/x402/jobs', body, key, { payTo: market.id, asset: token, most: terms.lock }, opts)
-  readFrom(market.server, data.ledger)
-  return { id: Number(data.returnValue), hash: String(data.hash), full, payment }
+  const body = await signCallUntried(market.server, key, market.id, calls.postPaid(key.publicKey(), ready.terms, ready.budgetBox, ready.sealedJob))
+  let payment: Payment | undefined
+  // What the operator answers is not taken for granted: the market is asked which job it is, also if there is no answer.
+  const posted = await client.follow(ready, async () => {
+    const { data, ...rest } = await paid('/x402/jobs', body, key, { payTo: market.id, asset: token, most: ready.terms.lock }, opts)
+    readFrom(market.server, data.ledger)
+    payment = rest.payment
+    return { hash: typeof data.hash === 'string' ? data.hash : undefined }
+  })
+  return { ...posted, payment }
 }
 
 /** Bid for a job in one request, with a payment if the host's balance in the market does not cover the deposit. */

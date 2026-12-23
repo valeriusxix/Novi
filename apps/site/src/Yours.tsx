@@ -1,6 +1,6 @@
 import type { Job } from '@market/core'
 import { me } from './account.ts'
-import { market, useLive } from './chain.ts'
+import { market, useJobs, useLive } from './chain.ts'
 import { useNow } from './now.ts'
 import { standing, xlm } from './words.ts'
 
@@ -8,10 +8,21 @@ import { standing, xlm } from './words.ts'
 const readAll = async (ids: number[]) => (await Promise.all(ids.sort((a, b) => b - a).slice(0, 12).map((id) => market.job(id).catch(() => undefined)))).filter((j): j is Job => j !== undefined)
 
 export function YourJobs() {
-  const ids = me.jobs()
-  const { data } = useLive(() => readAll(me.jobs()), () => 6000, ids.length)
+  const { data: latest } = useJobs()
+  // Also one that this browser has no note of, because it never heard that the posting had worked.
+  const ids = () => [...new Set([...me.jobs(), ...(latest ?? []).filter((j) => j.client === me.address('client')).map((j) => j.id)])]
+  const { data } = useLive(() => readAll(ids()), () => 6000, ids().length)
   if (!data?.length) return null
-  return <List title="Your jobs" jobs={data} mine={(j) => `Budget ${xlm(me.job(j.id)!.budget)}`} />
+  return (
+    <List
+      title="Your jobs"
+      jobs={data}
+      mine={(j) => {
+        const budget = me.job(j.id)?.budget ?? j.budget
+        return budget === undefined ? 'Budget sealed' : `Budget ${xlm(budget)}`
+      }}
+    />
+  )
 }
 
 export function YourBids() {

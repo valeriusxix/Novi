@@ -1,8 +1,8 @@
 /**
  * The whole market end to end, on the network that `npm run testnet:setup` set
  * up. An operator, five demo hosts and the stand-in judge run as they would on
- * servers, each with its own keys, and seven clients have a job done, each to
- * show something else:
+ * servers, each with its own keys, and nine clients put out a job, each to show
+ * something else:
  *
  *   1. direct    A client posts from its own account. Hosts bid, the best wins, the client approves.
  *   2. x402      An agent whose account was paid from the private pool posts with one paid HTTP
@@ -13,9 +13,14 @@
  *                again, and the client has its money and the winner's deposit is gone.
  *   5. broken    One host sends noise for a bid, and is left out with evidence that anyone can check. The
  *                client complains with noise too: it loses the case, and the judge carries on.
- *   6. silent    The client never looks. The host is paid once the time for that is up.
+ *   6. silent    The client never looks. The host is paid once the time for that is up. The operator
+ *                has no room for its call, so it sends the call that it had signed for it itself.
  *   7. agents    Two agents that only have the MCP tools: one puts out a job in words and pays over
  *                x402, the other bids over x402, does it, and is paid when the first approves.
+ *   8. back      The winner reads the job and hands it back, which costs half its deposit. It gives a
+ *                reason that the judge accepts, and has that back.
+ *   9. lying     The job is more work than its summary says. The operator calls it off, and no host
+ *                has anything to do with it.
  *
  *   MARKET_E2E_FUND=plain   give the agent its money directly instead of through the pool
  *                           (which needs `npm run build:fund`)
@@ -54,6 +59,7 @@ function check(what: string, ok: boolean, seen?: unknown): void {
 }
 
 const report: Record<string, unknown> = {}
+const { postFee, hostBond } = await market.config()
 
 /** Follow a job, and say what happens to it. */
 function follow(story: string, client: MarketClient, id: number, there: (job: Job) => boolean): Promise<Job> {
@@ -90,11 +96,11 @@ async function direct(): Promise<void> {
   const client = new MarketClient({ market, key: key(s, 'client') })
   const work: Work = MODEL ? { kind: 'generate', prompt: 'The Moon is', maxTokens: 24 } : { kind: 'primes', n: 100_000_000 }
   const { id, hash, full } = await client.post(posting(work))
-  logTx(s, `job ${id} is posted, with ${stroopsToXlm((await market.job(id)).terms.lock)} XLM in escrow`, hash)
+  logTx(s, `job ${id} is posted, with ${stroopsToXlm((await market.job(id)).terms.lock)} XLM locked`, hash!)
 
   // While bidding is on, nobody can tell the budget, and what a host sent is a box.
   const open = await follow('direct', client, id, (job) => job.bids.length >= 3)
-  check('the budget is not there to be read while bidding is on', open.state === 'open' && open.budget === undefined && open.escrow === open.terms.lock, open)
+  check('the budget is not there to be read while bidding is on', open.state === 'open' && open.budget === undefined && open.escrow === open.terms.lock - postFee, open)
   check('neither are the bids', open.bids.every((b) => !('price' in b)) && (await market.sealed(id, open.bids[0].hostId))?.length === 251)
   check('a job says what it is about, and not more', !JSON.stringify(open.terms.summary).includes(JSON.stringify(Object.values(full.work)[1])))
 
@@ -126,13 +132,13 @@ async function overX402(): Promise<void> {
   const before = await balanceOf(agent.key.publicKey())
   const posted = await postOverX402(agent, posting({ kind: 'hash', input: 'full moon', rounds: 3_000_000 }, { weights: { price: 20, rating: 20, time: 60 } }), { operator: OPERATOR })
   check('the job was paid for over x402, in the same transaction', posted.payment?.transaction === posted.hash, posted.payment)
-  logTx(s, `x402: ${stroopsToXlm(posted.payment!.amount)} XLM go straight into escrow, and job ${posted.id} is posted with them`, posted.hash)
+  logTx(s, `x402: ${stroopsToXlm(posted.payment!.amount)} XLM go straight into escrow, and job ${posted.id} is posted with them`, posted.hash!)
   const done = await follow('x402', agent, posted.id, inState('delivered'))
   checkWinner(done)
   const result = await agent.result(done)
   check('the agent can read the result', typeof (result?.output as { digest?: string }).digest === 'string', result)
   logTx(s, `job ${posted.id} is approved by the agent, and the operator pays the fee`, (await agent.approve(posted.id, 4)).hash)
-  check('the agent paid the price of the job and not a stroop for fees', before - (await balanceOf(agent.key.publicKey())) === done.winner!.price)
+  check('the agent paid the price of the job and of posting it, and not a stroop for fees', before - (await balanceOf(agent.key.publicKey())) === done.winner!.price + postFee)
   const { sequence } = (await server.getAccountEntry(agent.key.publicKey())) as unknown as { sequence?: unknown }
   report.x402 = { job: await market.job(posted.id), payment: posted.payment, agent: agent.key.publicKey(), sequence: String(sequence), output: result?.output }
 }
@@ -167,7 +173,7 @@ async function missed(): Promise<void> {
   const before = await balanceOf(k.publicKey())
   const done = await follow('missed', client, id, (j) => j.state === 'delivered' && j.winner?.hostId !== bad.id)
   const host = await market.host(bad.id)
-  check('the host that let the job down lost its deposit and standing', host.locked === 0n && host.balance === 0n && host.missed === 1 && host.strikes === 1 && host.rating < 500, host)
+  check('the host that let the job down lost its deposit and standing', host.locked === 0n && host.balance === 0n && host.missed === 1 && host.strikes === 1 && host.rating < 300 && host.bond === hostBond, host)
   const back = (await balanceOf(k.publicKey())) - before
   check('the client got back what the runner-up did not cost, and gains nothing from the miss', back === done.budget! - done.winner!.price, { back, done })
   await client.approve(id, 5)
@@ -221,11 +227,46 @@ async function broken(): Promise<void> {
 }
 
 async function silent(): Promise<void> {
-  const client = new MarketClient({ market, key: await newAccount() })
+  const k = await newAccount()
+  const noRoom = (async () => Response.json({ error: 'too many calls are waiting' }, { status: 503 })) as typeof fetch
+  const client = new MarketClient({ market, key: k, caller: sponsoredBy(OPERATOR, k, noRoom) })
   const { id } = await client.post(posting({ kind: 'primes', n: 30_000_000 }, { reviewTime: 10 }))
   const over = await follow('silent', client, id, (j) => isOver(j.state))
   check('the host was paid without a word from the client', over.state === 'paid' && over.escrow === 0n, over)
   report.silent = { job: over }
+}
+
+async function handedBack(): Promise<void> {
+  const [bad, k] = await Promise.all([badHost('Wane', false), newAccount()])
+  const client = new MarketClient({ market, key: k })
+  const { id, full } = await client.post(posting({ kind: 'primes', n: 15_000_000 }, { fallback: false, window: WINDOW + 5 }))
+  const job = await market.job(id)
+  await bad.bidFor(job)
+  const won = await follow('back', client, id, inState('working'))
+  check('the lowest and fastest offer won', won.winner?.hostId === bad.id, won.winner)
+  // A browser that lost everything but its account could still show the judge what the job was.
+  check('the client can read its own job back from the market', (await client.full(won))?.salt === full.salt)
+  const before = await balanceOf(k.publicKey())
+  const { hash, claimed } = await bad.host.handBack(id, 'My machine broke down.')
+  logTx(s, `job ${id}: host ${bad.id} hands it back, loses half its deposit and asks the judge`, hash)
+  const host = await market.host(bad.id)
+  check('that costs half the deposit and counts against it', claimed && host.balance === job.deposit / 2n && host.locked === 0n && host.handedBack === 1 && host.strikes === 1 && host.rating < 300, host)
+  const over = await market.job(id)
+  check('the client has its whole budget back', over.state === 'missed' && (await balanceOf(k.publicKey())) - before === won.escrow, over)
+  // A reason in words is for a person, so the judge's program leaves it alone. Here is that person.
+  logTx(s, `job ${id}: the judge accepts the reason`, (await market.send(new KeyCaller(key(s, 'judge')), calls.answerClaim(id, bad.id, true))).hash)
+  const cleared = await market.host(bad.id)
+  check('the host has it all back, and its record is clean', cleared.balance === job.deposit && cleared.strikes === 0 && cleared.rating === 300, cleared)
+  report.back = { job: await market.job(id), host: cleared }
+}
+
+async function lying(): Promise<void> {
+  const k = await newAccount()
+  const client = new MarketClient({ market, key: k })
+  const { id } = await client.post(posting({ kind: 'primes', n: 190_000_000 }, { summary: 'Count prime numbers, about 1 core-second of work.' }))
+  const over = await follow('lying', client, id, (j) => isOver(j.state))
+  check('a job that is not what it says is called off, before a host has to deal with it', over.state === 'cancelled' && over.bids.length > 0 && over.winner === undefined && over.escrow === 0n, over)
+  report.lying = { job: over }
 }
 
 interface JobAnswer {
@@ -299,10 +340,10 @@ async function main(): Promise<void> {
   const heldBefore = await market.held()
   const before = s.txs.length
   // They do not get in each other's way: a market has many jobs at once.
-  await Promise.all([direct(), overX402(), missed(), wrong(), broken(), silent(), agents()])
+  await Promise.all([direct(), overX402(), missed(), wrong(), broken(), silent(), agents(), handedBack(), lying()])
 
   const [hosts, held] = await Promise.all([market.hosts(), market.held()])
-  const theirs = hosts.reduce((sum: bigint, h: MarketHost) => sum + h.balance + h.locked, 0n)
+  const theirs = hosts.reduce((sum: bigint, h: MarketHost) => sum + h.balance + h.locked + h.bond, 0n)
   const jobs = await market.recent(20)
   const escrow = jobs.reduce((sum, j) => sum + j.escrow, 0n)
   check('every stroop in the market is accounted for', held.held === theirs + escrow + held.sunk, { held, theirs, escrow })
@@ -318,7 +359,7 @@ async function main(): Promise<void> {
 
   const write = (name: string, data: unknown) => writeFileSync(new URL(`${name}.json`, OUT), JSON.stringify(data, (_k, v) => (typeof v === 'bigint' ? v.toString() : v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v), 2) + '\n')
   write('summary', { at: new Date().toISOString(), market: market.id, marketLink: contractLink(market.id), stories: report, hosts, held, txs: s.txs })
-  console.log('\nEnd-to-end run passed: posted, bid, awarded, delivered, approved, missed, slashed, disputed and settled.')
+  console.log('\nEnd-to-end run passed: posted, bid, awarded, delivered, approved, missed, slashed, handed back, disputed and settled.')
 }
 
 main()

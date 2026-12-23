@@ -168,7 +168,7 @@ function Hosts({ hosts }: { hosts: Live<MarketHost[]> }) {
   return (
     <section id="hosts">
       <h2>Hosts</h2>
-      <p className="lead">Clients rate each job, and the contract keeps the score. A missed deadline counts twice, costs the deposit, and three of them shut a host out for a month.</p>
+      <p className="lead">Clients rate each job, and the contract keeps the score. A new host starts at 300 out of 1,000 and puts up a bond. A missed deadline counts twice and costs the deposit, a job handed back costs half of it, and three of either shut a host out for a month.</p>
       {list?.length ? (
         <div className="scroll">
           <table className="cards">
@@ -215,10 +215,10 @@ function Hosts({ hosts }: { hosts: Live<MarketHost[]> }) {
 }
 
 const STEPS = [
-  ['A client posts a job', 'It says in a line what the work is, and seals the rest: the full job and the budget. A round sum above the budget goes into escrow, so the lock does not give the budget away.'],
+  ['A client posts a job', 'It says in a line what the work is, and seals the rest: the full job and the budget. A round sum above the budget goes into escrow, and chance decides how far above, so the lock says little about the budget. Posting has a small price, which keeps others from flooding the market.'],
   ['Hosts seal their bids', 'A bid is a price and a time, with a deposit of a tenth of the escrow. It has two locks. One opens with a public random beacon, after bidding ends. The other opens with the operator’s key.'],
   ['The best bid wins', 'Price against budget, the host’s rating and its time are weighed the way the client chose. The operator has to prove to the contract that the winner scored best, without showing the losing prices.'],
-  ['The host does the work', 'Only the winner gets to read the job. It hands in the result sealed for the client. If it misses its own deadline it loses the deposit, and the next best bid takes over. A lost deposit goes to nobody, so nobody gains from a job that fails.'],
+  ['The host does the work', 'Only the winner gets to read the job. It hands in the result sealed for the client. If it misses its own deadline it loses the deposit, if it hands the job back it loses half, and the next best bid takes over. A lost deposit goes to nobody, so nobody gains from a job that fails.'],
   ['The client approves', 'The host is paid and rated. A client that says nothing in time counts as content. One that rejects the result puts up a deposit too, and a judge decides who loses theirs. Without a verdict in a week, nobody gets the price and both lose half a deposit.'],
 ]
 

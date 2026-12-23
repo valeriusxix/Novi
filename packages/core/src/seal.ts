@@ -239,14 +239,34 @@ export function openOffer(bid: SealedOffer, ctx: SealContext, operator: SealKey,
   const shared = eB.multiply(operator.secret).toBytes()
   const opened = openWith(bid, ctx, beaconSignature, shared)
   if (opened) return { opened }
-  // The same number x behind X = x*B and shared = x*eB (Chaum-Pedersen).
-  const k = randomScalar(L.ORDER)
-  const c = evidenceChallenge(ctx, operator.publicKey, eB, shared, Point.BASE.multiply(k), eB.multiply(k))
-  return { evidence: { shared, proof: concat(L.toBytes(c), L.toBytes(L.create(k + c * operator.secret))) } }
+  return { evidence: proveShared(OUT, bidOf(ctx), operator, eB.toBytes())! }
 }
 
-function evidenceChallenge(ctx: SealContext, operator: Uint8Array, eB: RistrettoPoint, shared: Uint8Array, a: RistrettoPoint, b: RistrettoPoint): bigint {
-  return challenge('market/evidence/2', ctx.tag, numberBytes(BigInt(ctx.who), 4), operator, eB.toBytes(), shared, a.toBytes(), b.toBytes())
+const OUT = 'market/evidence/2'
+const bidOf = (ctx: SealContext) => [ctx.tag, numberBytes(BigInt(ctx.who), 4)]
+
+/**
+ * The secret that a key shares with somebody's `eB`, and a proof that it is the
+ * right one: the same number x is behind X = x*B and shared = x*eB
+ * (Chaum-Pedersen). It says nothing else about the key. Undefined if `eB` is no
+ * key, and then nobody shares anything with it.
+ */
+export function proveShared(use: string, about: Uint8Array[], key: SealKey, eB: Uint8Array): Evidence | undefined {
+  const point = readPoint(eB)
+  if (!point) return undefined
+  const shared = point.multiply(key.secret).toBytes()
+  const k = randomScalar(L.ORDER)
+  const c = challenge(use, ...about, key.publicKey, eB, shared, Point.BASE.multiply(k).toBytes(), point.multiply(k).toBytes())
+  return { shared, proof: concat(L.toBytes(c), L.toBytes(L.create(k + c * key.secret))) }
+}
+
+/** Whether that is the secret which the key `x` shares with `eB`. */
+export function isShared(use: string, about: Uint8Array[], publicKey: Uint8Array, eB: Uint8Array, { shared, proof }: Evidence): boolean {
+  const [x, e, d, c, s] = [readPoint(publicKey), readPoint(eB), readPoint(shared), readScalar(proof.subarray(0, 32)), readScalar(proof.subarray(32))]
+  if (!x || !e || !d || c === undefined || s === undefined) return false
+  const a = Point.BASE.multiplyUnsafe(s).subtract(x.multiplyUnsafe(c))
+  const b = e.multiplyUnsafe(s).subtract(d.multiplyUnsafe(c))
+  return challenge(use, ...about, publicKey, eB, shared, a.toBytes(), b.toBytes()) === c
 }
 
 /**
@@ -254,13 +274,8 @@ function evidenceChallenge(ctx: SealContext, operator: Uint8Array, eB: Ristretto
  * takes what is on chain and the beacon's public signature. False means the
  * operator left out a bid that was good.
  */
-export function checkEvidence(bid: SealedOffer, ctx: SealContext, operatorKey: Uint8Array, beaconSignature: string, { shared, proof }: Evidence): boolean {
+export function checkEvidence(bid: SealedOffer, ctx: SealContext, operatorKey: Uint8Array, beaconSignature: string, evidence: Evidence): boolean {
   if (!isSignedProperly(bid, ctx)) return true
-  const eB = Point.fromBytes(bid.box.subarray(96, 128))
-  const [x, d, c, s] = [readPoint(operatorKey), readPoint(shared), readScalar(proof.subarray(0, 32)), readScalar(proof.subarray(32))]
-  if (!x || !d || c === undefined || s === undefined) return false
-  const a = Point.BASE.multiplyUnsafe(s).subtract(x.multiplyUnsafe(c))
-  const b = eB.multiplyUnsafe(s).subtract(d.multiplyUnsafe(c))
-  if (evidenceChallenge(ctx, operatorKey, eB, shared, a, b) !== c) return false
-  return openWith(bid, ctx, beaconSignature, shared) === undefined
+  if (!isShared(OUT, bidOf(ctx), operatorKey, bid.box.subarray(96, 128), evidence)) return false
+  return openWith(bid, ctx, beaconSignature, evidence.shared) === undefined
 }

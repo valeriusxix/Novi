@@ -19,7 +19,7 @@ type Side = 'client' | 'host'
 interface Kept {
   client?: string
   host?: string
-  /** What only you know of your jobs: the full job, and the budget (stroops). */
+  /** What only you know of your jobs: the full job, and the budget (stroops). A job is also in the market, sealed, in case this gets lost. */
   jobs: Record<number, { full: FullJob; budget: string }>
   /** And of your bids. */
   bids: Record<number, { price: string; time: number }>

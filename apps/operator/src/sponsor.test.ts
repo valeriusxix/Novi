@@ -67,6 +67,42 @@ describe('the accounts that pay fees', () => {
     expect(s.spentToday()).toBe(MAX_FEE)
   })
 
+  it('go on with the budget of the day after a restart, and are careful until they know what is left of it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2027, 0, 1, 12) })
+    let history: () => Promise<number> = async () => Promise.reject(new Error('no answer'))
+    const restarted = () => new Sponsors({ accounts, feesPerDay: 1000, spentBefore: () => history() })
+    const spend = async (s: Sponsors, urgent: boolean, fee: number) => {
+      const done = begin(s, 'x', urgent)
+      await settle()
+      running.at(-1)?.end({ fee })
+      return done
+    }
+    const s = restarted()
+    await expect(s.learn()).rejects.toThrow('no answer')
+    await expect(begin(s, 'x')).rejects.toMatchObject({ status: 503, message: expect.stringContaining('just started') })
+    await spend(s, true, 200)
+    await expect(begin(s, 'x', true)).rejects.toMatchObject({ status: 503 }) // that was the last fifth
+
+    history = async () => 700
+    await s.learn()
+    await s.learn() // counts once
+    expect(s.spentToday()).toBe(900)
+    await expect(begin(s, 'x')).rejects.toMatchObject({ status: 503 })
+    await spend(s, true, 100)
+    await expect(begin(s, 'x', true)).rejects.toMatchObject({ status: 503 })
+
+    // However often it is started again.
+    history = async () => 1000
+    for (let i = 0; i < 3; i++) {
+      const again = restarted()
+      await again.learn()
+      await expect(begin(again, 'x', true)).rejects.toMatchObject({ status: 503 })
+    }
+    vi.setSystemTime(Date.UTC(2027, 0, 2, 0, 1))
+    await spend(s, false, 1)
+    expect(s.spentToday()).toBe(1)
+  })
+
   it('are always the same for one secret, and others for another', () => {
     const secret = Keypair.random()
     expect(sponsorsOf(secret, 2).map((k) => k.publicKey())).toEqual(sponsorsOf(secret, 3).slice(0, 2).map((k) => k.publicKey()))

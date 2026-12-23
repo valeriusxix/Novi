@@ -89,10 +89,17 @@ describe('awarding a job', () => {
   it('says what is wrong with a posting that cannot be awarded', async () => {
     const id = await withBids([{ price: 50n, time: 60 }])
     const raw = await market.job(id)
-    expect(await award({ ...raw, terms: { ...raw.terms, lock: 99n } })).toEqual({ problem: 'the budget is more than was locked' })
-    expect(await award({ ...raw, terms: { ...raw.terms, kind: 'hash' } })).toEqual({ problem: 'the job is not the one that was posted' })
+    expect(await award({ ...raw, escrow: 99n })).toEqual({ problem: 'the budget is more than was locked' })
+    expect(await award({ ...raw, terms: { ...raw.terms, kind: 'hash' } })).toEqual({ problem: 'it is another kind of work than it said' })
+    expect(await award({ ...raw, terms: { ...raw.terms, replyKey: new Uint8Array(32).fill(255) } })).toEqual({ problem: 'no result can be sealed for its client' })
     expect(await award({ ...raw, client: hosts[0].key.publicKey() })).toEqual({ problem: 'the budget does not open' })
     market.setPaper(id, 'job', new Uint8Array(100))
-    expect(await award(raw)).toEqual({ problem: 'the job is not the one that was posted' })
+    expect(await award(raw)).toEqual({ problem: 'the sealed job does not open, or is no job' })
+  })
+
+  it('hands nobody a job that is more work than it said, as handing it back would cost the host', async () => {
+    const { id } = await client.post({ work: { kind: 'primes', n: 200_000_000 }, summary: 'Count prime numbers, about 1 core-second of work.', budget: 100n, maxTime: 600 })
+    await hosts[0].bid(await market.job(id), { price: 50n, time: 60 })
+    expect(await award(await market.job(id))).toEqual({ problem: 'it is more work than it said' })
   })
 })

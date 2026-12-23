@@ -1,5 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js'
-import { openLetter, sealLetter } from './letter.ts'
+import { LETTER_EXTRA, openLetter, openOwnLetter, sealLetter, sealOwnLetter } from './letter.ts'
 import { utf8, type SealKey } from './seal.ts'
 
 /** What the work is, and the letters about it (see letter.ts). */
@@ -23,10 +23,29 @@ export const WORK_LIMITS = {
   hashRoundsMax: 500_000_000,
   textMax: 4096,
   maxTokensMax: 256,
+  /** As JSON. A character can take several bytes, and what counts in the market is bytes. */
+  bytesMax: 4860,
 }
+
+/** The most the market passes on from one party to another, in bytes, and the most a job may take up of that (as in the contract). */
+export const MAX_PAPER = 8192
+export const MAX_JOB = 5000
+
+/** The most a result may take up, and what a client says against one, as JSON in bytes. With that, a complaint has room for any job. */
+export const RESULT_BYTES = MAX_PAPER - LETTER_EXTRA
+export const REASON_BYTES = 3000
+
+const bytesOf = (value: unknown) => utf8(canonical(value)).length
 
 /** What is wrong with it, or null if it is fine. */
 export function workProblem(work: unknown): string | null {
+  const wrong = workShapeProblem(work)
+  if (wrong) return wrong
+  const bytes = bytesOf(work)
+  return bytes <= WORK_LIMITS.bytesMax ? null : `the work takes up ${bytes} bytes, and the market has room for ${WORK_LIMITS.bytesMax}. Put what is long behind a link`
+}
+
+function workShapeProblem(work: unknown): string | null {
   if (!work || typeof work !== 'object') return 'the work must be an object'
   const w = work as Record<string, unknown>
   const int = (v: unknown, lo: number, hi: number) => Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi
@@ -87,18 +106,75 @@ function readJson(text: string | undefined): unknown {
 /** The first letter has no job number yet, so it goes by the client and the hash of the job. */
 const newJob = (client: string, details: Uint8Array) => `job of ${client}: ${Buffer.from(details).toString('hex')}`
 
-/** The full job, from the client to the operator. */
-export const sealJob = (job: FullJob, client: string, operator: Uint8Array) => sealLetter(JSON.stringify(job), newJob(client, detailsHash(job)), operator)
+/**
+ * The full job, from the client to the operator. The client can open it again
+ * with its own secret (`openOwnJob`): it needs the job to complain about a
+ * result, and a copy that is only on its own machine can get lost.
+ */
+export const sealJob = (job: FullJob, client: string, operator: Uint8Array, secret: Uint8Array) => sealOwnLetter(canonical(job), newJob(client, detailsHash(job)), operator, secret)
 
 export const openJob = (letter: Uint8Array, client: string, details: Uint8Array, operator: SealKey) => asFullJob(readJson(openLetter(letter, newJob(client, details), operator)))
 
-/** The full job, from the operator to the winner. */
-export const sealHandover = (job: FullJob, tag: Uint8Array, host: Uint8Array) => sealLetter(JSON.stringify(job), `handover ${Buffer.from(tag).toString('hex')}`, host)
+export const openOwnJob = (letter: Uint8Array, client: string, details: Uint8Array, operator: Uint8Array, secret: Uint8Array) => asFullJob(readJson(openOwnLetter(letter, newJob(client, details), operator, secret)))
 
-export const openHandover = (letter: Uint8Array, tag: Uint8Array, host: SealKey) => asFullJob(readJson(openLetter(letter, `handover ${Buffer.from(tag).toString('hex')}`, host)))
+/** The full job, from the operator to the winner. */
+export const sealHandover = (job: FullJob, tag: Uint8Array, host: Uint8Array) => sealLetter(canonical(job), handoverOf(tag), host)
+
+export const openHandover = (letter: Uint8Array, tag: Uint8Array, host: SealKey) => readHandover(openLetter(letter, handoverOf(tag), host))
+
+export const handoverOf = (tag: Uint8Array) => `handover ${Buffer.from(tag).toString('hex')}`
+export const readHandover = (text: string | undefined): FullJob | undefined => asFullJob(readJson(text))
+
+/** Why the market cannot pass this result on, or undefined if it can. */
+export function resultProblem(output: unknown): string | undefined {
+  const bytes = bytesOf(output)
+  return bytes > RESULT_BYTES ? `the result takes up ${bytes} bytes, and the market has room for ${RESULT_BYTES}. Put it behind a link` : undefined
+}
 
 /** The result, from the winner to the client. */
-export const sealResult = (output: unknown, tag: Uint8Array, client: Uint8Array) => sealLetter(canonical(output), `result ${Buffer.from(tag).toString('hex')}`, client)
+export function sealResult(output: unknown, tag: Uint8Array, client: Uint8Array): Uint8Array {
+  const problem = resultProblem(output)
+  if (problem) throw new Error(problem)
+  return sealLetter(canonical(output), `result ${Buffer.from(tag).toString('hex')}`, client)
+}
+
+/**
+ * A result in the form that belongs to the work, whoever wrote it down: a
+ * program hands in `{ n, primes }`, and a person or an agent may write "168".
+ * Undefined if it cannot be a result of this work. Whether it is right is
+ * another question.
+ */
+export function asResult(work: Work, said: unknown): unknown {
+  const text = typeof said === 'string' ? said.trim() : undefined
+  const from = text === undefined ? said : (readJson(text) ?? text)
+  const o = (from && typeof from === 'object' ? from : {}) as Record<string, unknown>
+  switch (work.kind) {
+    case 'primes': {
+      const primes = typeof from === 'number' ? from : o.primes
+      return Number.isSafeInteger(primes) && (primes as number) >= 0 && (o.n ?? work.n) === work.n ? { n: work.n, primes } : undefined
+    }
+    case 'hash': {
+      // Not `from`: a digest of nothing but digits is not a number.
+      const digest = text !== undefined && isDigest(text) ? text : o.digest
+      return isDigest(digest) && (o.rounds ?? work.rounds) === work.rounds ? { rounds: work.rounds, digest: digest.toLowerCase() } : undefined
+    }
+    case 'generate':
+      if (typeof o.text === 'string') return typeof o.model === 'string' ? { model: o.model, text: o.text } : { text: o.text }
+      return text ? { text } : undefined
+    case 'custom':
+      return said === undefined || said === null || text === '' ? undefined : said
+  }
+}
+
+const isDigest = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v)
+
+/** What a result of this kind of work has to look like, for whoever writes one down. */
+export const RESULT_FORM: Record<WorkKind, string> = {
+  primes: 'the number of primes and nothing else, for example 168',
+  hash: 'the last hash and nothing else, as 64 hexadecimal digits',
+  generate: 'the text that came out',
+  custom: 'whatever the job asks for',
+}
 
 /** The result, or undefined if it does not open. (A result can itself be anything, so it comes wrapped.) */
 export function openResult(letter: Uint8Array, tag: Uint8Array, client: SealKey): { output: unknown } | undefined {
@@ -118,7 +194,11 @@ export interface Complaint {
   replySecret: string
 }
 
-export const sealComplaint = (c: Complaint, tag: Uint8Array, judge: Uint8Array) => sealLetter(JSON.stringify(c), `complaint ${Buffer.from(tag).toString('hex')}`, judge)
+export function sealComplaint({ reason, job, replySecret }: Complaint, tag: Uint8Array, judge: Uint8Array): Uint8Array {
+  const bytes = bytesOf(reason)
+  if (bytes > REASON_BYTES) throw new Error(`what you say against the result takes up ${bytes} bytes, and there is room for ${REASON_BYTES}`)
+  return sealLetter(canonical({ reason, job, replySecret }), `complaint ${Buffer.from(tag).toString('hex')}`, judge)
+}
 
 /** The complaint, or undefined if it does not open or is not one. */
 export function openComplaint(letter: Uint8Array, tag: Uint8Array, judge: SealKey): Complaint | undefined {
