@@ -11,7 +11,7 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError
 use ark_snark::SNARK;
 use ark_std::rand::{CryptoRng, RngCore};
 
-use crate::{blank, Auction};
+use crate::{blank, Award};
 
 /// A (64), B (128), C (64).
 pub const PROOF_BYTES: usize = 256;
@@ -20,8 +20,8 @@ pub fn setup<R: RngCore + CryptoRng>(rng: &mut R) -> ProvingKey<Bn254> {
     Groth16::<Bn254>::circuit_specific_setup(blank(), rng).expect("the circuit has a fixed shape").0
 }
 
-pub fn prove<R: RngCore + CryptoRng>(key: &ProvingKey<Bn254>, auction: &Auction, rng: &mut R) -> Result<[u8; PROOF_BYTES], SynthesisError> {
-    let proof = Groth16::<Bn254>::prove(key, auction.clone(), rng)?;
+pub fn prove<R: RngCore + CryptoRng>(key: &ProvingKey<Bn254>, award: &Award, rng: &mut R) -> Result<[u8; PROOF_BYTES], SynthesisError> {
+    let proof = Groth16::<Bn254>::prove(key, award.clone(), rng)?;
     Ok(proof_bytes(&proof))
 }
 

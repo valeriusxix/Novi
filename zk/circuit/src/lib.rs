@@ -1,25 +1,38 @@
-//! # The clearing proof
+//! # The award proof
 //!
-//! Shows that a sealed-bid auction was cleared by its own rules, without
-//! showing any bid.
+//! Shows that a job went to the best of its sealed bids, without showing the
+//! others.
 //!
-//! Hosts commit to a price per second for a job. When bidding is over the relay
-//! opens the bids and names a winner and a price. This circuit proves, about the
-//! commitments that are on chain:
+//! A bid is a price for the whole job and the time the host promises to take.
+//! The client's budget is sealed in the same way until bidding ends. The
+//! operator then opens everything and names a winner. This circuit proves,
+//! about the commitments that are on chain:
 //!
-//! - the winner is the lowest bid, and the earlier one if two are the same;
-//! - that bid is no more than the renter's maximum;
-//! - the clearing price is what the runner-up asked, or the renter's maximum if
-//!   that is lower or there was no other bid (a second-price auction, so asking
-//!   its true price is every host's best move);
-//! - or, if the relay names no winner, that every bid was above the maximum.
+//! - the budget it shows is the one the client committed to;
+//! - the winner's price is within the budget, and its time within the client's
+//!   limit;
+//! - no other bid that is within both has a better score, and none that came
+//!   earlier has the same one;
+//! - the price and time it shows are the ones the winner committed to;
+//! - or, if it names no winner, that no bid was within both.
 //!
-//! The proof gives away nothing else: not the winner's own price, not whose
-//! price set the clearing price, and not what the others asked.
+//! The proof gives away nothing else about the losing bids.
 //!
-//! A bid's commitment is `Poseidon(tag, host id, price, salt)`. The tag stands
-//! for one auction in one contract on one network, so a commitment copied from
-//! another host or another auction does not open.
+//! A bid's commitment is `Poseidon(tag, host id, offer, salt)`, where the offer
+//! is the price and the time in one number. The tag stands for one job in one
+//! contract on one network, so a commitment copied from another host or another
+//! job does not open.
+//!
+//! ## The score
+//!
+//! Three shares, each from 0 to 1, weighed as the client asked:
+//!
+//! - price: how far under the budget, `(budget - price) / budget`;
+//! - rating: the host's rating on chain, out of 1000;
+//! - time: how far under the limit, `(max_time - time) / max_time`.
+//!
+//! The circuit compares the sum multiplied by `1000 * budget * max_time`, so
+//! that there is nothing to divide and nothing to round.
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
@@ -34,89 +47,142 @@ pub mod groth16;
 mod params;
 pub mod poseidon;
 
-/// The most bids one auction takes. The market contract has the same limit.
-pub const SLOTS: usize = 8;
-/// What the relay names as the winner when no bid was low enough.
+/// The most bids one job takes. The market contract has the same limit.
+pub const SLOTS: usize = 16;
+/// What the operator names as the winner when no bid was within the client's limits.
 pub const NO_WINNER: u32 = SLOTS as u32;
+/// The best rating there is.
+pub const MAX_RATING: u16 = 1000;
+/// In a budget's commitment, this stands where a bid has its host's id.
+pub const CLIENT: u32 = u32::MAX;
 /// How many numbers the contract passes to the verifier.
-pub const PUBLIC_INPUTS: usize = 3 + SLOTS + 4;
+pub const PUBLIC_INPUTS: usize = 1 + SLOTS / 4 + SLOTS + 6;
+
+/// A score is below this many bits: 100 (weights) * 1000 * 2^64 (budget) * 2^32 (time).
+const SCORE_BITS: usize = 113;
+
+/// What a host offers: the job for this price, within this many seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offer {
+    pub price: u64,
+    pub time: u32,
+}
+
+impl Offer {
+    fn packed(&self) -> Fr {
+        Fr::from(self.price as u128 | (self.time as u128) << 64)
+    }
+}
 
 /// An opened bid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bid {
     pub host_id: u32,
-    pub price: u64,
+    /// The host's rating when it bid, out of `MAX_RATING`.
+    pub rating: u16,
+    pub offer: Offer,
     pub salt: Fr,
 }
 
 impl Bid {
     pub fn commitment(&self, tag: Fr) -> Fr {
-        poseidon::hash4([tag, Fr::from(self.host_id), Fr::from(self.price), self.salt])
+        poseidon::hash4([tag, Fr::from(self.host_id), self.offer.packed(), self.salt])
     }
 }
 
-/// One of the auction's places. The contract fills them in the order bids arrive.
+/// One of the job's places. The contract fills them in the order bids arrive.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Slot {
     /// Nobody bid here.
     #[default]
     Empty,
     Opened(Bid),
-    /// A bid the relay could not open, so it takes no part. The contract
-    /// publishes which ones these are, and the relay's evidence for each.
-    Unreadable { host_id: u32, commitment: Fr },
+    /// A bid that takes no part: it could not be opened, or its host has had
+    /// its chance at this job, or does not stand by for it.
+    Out { host_id: u32, rating: u16, commitment: Fr },
 }
 
-/// How an auction ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Outcome {
-    /// The winner's slot, or `NO_WINNER`.
-    pub winner: u32,
-    /// What the winner is paid per second (0 without a winner).
-    pub price: u64,
+/// What the client said, and its budget opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Terms {
+    pub budget: u64,
+    pub budget_salt: Fr,
+    /// The most time the client gives, in seconds.
+    pub max_time: u32,
+    /// What counts for how much: price, rating, time. They add up to 100.
+    pub weights: [u8; 3],
 }
 
-/// The auction's rules, in the clear. The circuit proves that this was followed.
-pub fn clear(slots: &[Slot; SLOTS], max_price: u64) -> Outcome {
-    let bids = || slots.iter().enumerate().filter_map(|(i, s)| if let Slot::Opened(b) = s { Some((i, b.price)) } else { None });
-    let best = bids().filter(|(_, p)| *p <= max_price).min_by_key(|(i, p)| (*p, *i));
-    match best {
-        None => Outcome { winner: NO_WINNER, price: 0 },
-        Some((winner, _)) => {
-            let runner_up = bids().filter(|(i, _)| *i != winner).map(|(_, p)| p).min();
-            Outcome { winner: winner as u32, price: runner_up.unwrap_or(max_price).min(max_price) }
-        }
+impl Terms {
+    pub fn budget_commitment(&self) -> Fr {
+        poseidon::hash4([Fr::zero(), Fr::from(CLIENT), Fr::from(self.budget), self.budget_salt])
+    }
+
+    fn allows(&self, o: Offer) -> bool {
+        o.price <= self.budget && o.time <= self.max_time
+    }
+
+    /// The score of an offer that is within the limits, times `1000 * budget * max_time`.
+    pub fn score(&self, o: Offer, rating: u16) -> u128 {
+        let [price, trust, time] = self.weights.map(u128::from);
+        let (budget, max_time) = (self.budget as u128, self.max_time as u128);
+        1000 * (price * (budget - o.price as u128) * max_time + time * (max_time - o.time as u128) * budget) + trust * rating as u128 * budget * max_time
     }
 }
 
-/// Everything about one auction: what the contract knows, and the opened bids.
-#[derive(Clone, Debug)]
-pub struct Auction {
-    pub tag: Fr,
-    pub max_price: u64,
-    pub slots: [Slot; SLOTS],
-    pub outcome: Outcome,
+/// The market's rules, in the clear: the winner's slot, or `NO_WINNER`. The
+/// circuit proves that this was followed.
+pub fn best(terms: &Terms, slots: &[Slot; SLOTS]) -> u32 {
+    let mut best = (NO_WINNER, 0);
+    for (i, slot) in slots.iter().enumerate() {
+        let Slot::Opened(b) = slot else { continue };
+        if terms.allows(b.offer) {
+            let score = terms.score(b.offer, b.rating);
+            if best.0 == NO_WINNER || score > best.1 {
+                best = (i as u32, score);
+            }
+        }
+    }
+    best.0
 }
 
-impl Auction {
-    /// An auction cleared by the rules.
-    pub fn cleared(tag: Fr, max_price: u64, slots: [Slot; SLOTS]) -> Self {
-        let outcome = clear(&slots, max_price);
-        Auction { tag, max_price, slots, outcome }
+/// Everything about one award: what the contract knows, and the opened bids.
+#[derive(Clone, Debug)]
+pub struct Award {
+    pub tag: Fr,
+    pub terms: Terms,
+    pub slots: [Slot; SLOTS],
+    pub winner: u32,
+    /// The winner's offer. Zeros without a winner.
+    pub offer: Offer,
+}
+
+impl Award {
+    /// A job awarded by the rules.
+    pub fn by_the_rules(tag: Fr, terms: Terms, slots: [Slot; SLOTS]) -> Self {
+        let winner = best(&terms, &slots);
+        let offer = match slots.get(winner as usize) {
+            Some(Slot::Opened(b)) => b.offer,
+            _ => Offer::default(),
+        };
+        Award { tag, terms, slots, winner, offer }
     }
 
     /// The numbers the contract passes to the verifier, in this order. It works them out itself.
     ///
-    /// 0 the auction's tag, 1 and 2 the bidders' host ids (four to a number,
-    /// 32 bits each), 3 to 10 the commitments (0 in an empty slot), 11 which
-    /// slots take part (one bit each), 12 the winner's slot, 13 the clearing
-    /// price, 14 the renter's maximum.
+    /// - 0: the job's tag
+    /// - 1 to 4: the bidders, four to a number, each a host id (32 bits) and its rating (16)
+    /// - 5 to 20: the commitments (0 in an empty slot)
+    /// - 21: which slots take part, one bit each
+    /// - 22, 23: the budget's commitment, and the budget
+    /// - 24: the client's time limit (32 bits) and three weights (8 bits each)
+    /// - 25, 26: the winner's slot, and its offer: price (64 bits) and time (32)
     pub fn public_inputs(&self) -> Vec<Fr> {
         let mut out = Vec::with_capacity(PUBLIC_INPUTS);
         out.push(self.tag);
-        let ids: Vec<u32> = self.slots.iter().map(host_id_of).collect();
-        for four in ids.chunks(4) {
-            out.push(Fr::from(four.iter().rev().fold(0u128, |acc, id| (acc << 32) | *id as u128)));
+        for four in self.slots.chunks(4) {
+            let packed = four.iter().rev().map(who).fold([0u64; 4], |n, (id, rating)| shl48(n, id as u64 | (rating as u64) << 32));
+            out.push(Fr::from_bigint(ark_ff::BigInt(packed)).expect("192 bits"));
         }
         let mut mask = 0u64;
         for (i, slot) in self.slots.iter().enumerate() {
@@ -126,23 +192,31 @@ impl Auction {
                     mask |= 1 << i;
                     b.commitment(self.tag)
                 }
-                Slot::Unreadable { commitment, .. } => *commitment,
+                Slot::Out { commitment, .. } => *commitment,
             });
         }
+        let [price, rating, time] = self.terms.weights.map(u64::from);
         out.push(Fr::from(mask));
-        out.push(Fr::from(self.outcome.winner));
-        out.push(Fr::from(self.outcome.price));
-        out.push(Fr::from(self.max_price));
+        out.push(self.terms.budget_commitment());
+        out.push(Fr::from(self.terms.budget));
+        out.push(Fr::from(self.terms.max_time as u64 | price << 32 | rating << 40 | time << 48));
+        out.push(Fr::from(self.winner));
+        out.push(self.offer.packed());
         out
     }
 }
 
-fn host_id_of(slot: &Slot) -> u32 {
+fn who(slot: &Slot) -> (u32, u16) {
     match slot {
-        Slot::Empty => 0,
-        Slot::Opened(b) => b.host_id,
-        Slot::Unreadable { host_id, .. } => *host_id,
+        Slot::Empty => (0, 0),
+        Slot::Opened(b) => (b.host_id, b.rating),
+        Slot::Out { host_id, rating, .. } => (*host_id, *rating),
     }
+}
+
+/// A 256-bit number (lowest 64 bits first) moved up by 48 bits, with `low` in the space.
+fn shl48(n: [u64; 4], low: u64) -> [u64; 4] {
+    core::array::from_fn(|i| (n[i] << 48) | if i == 0 { low } else { n[i - 1] >> 16 })
 }
 
 /// `bits` as a number, lowest bit first.
@@ -156,28 +230,61 @@ fn number(bits: &[Boolean<Fr>]) -> FpVar<Fr> {
     sum
 }
 
-fn witness_bits(cs: &ConstraintSystemRef<Fr>, value: u64, n: usize) -> Result<Vec<Boolean<Fr>>, SynthesisError> {
+fn witness_bits(cs: &ConstraintSystemRef<Fr>, value: u128, n: usize) -> Result<Vec<Boolean<Fr>>, SynthesisError> {
     (0..n).map(|i| Boolean::new_witness(cs.clone(), || Ok((value >> i) & 1 == 1))).collect()
 }
 
-/// Enforce 0 <= x < 2^64. A difference that went below zero wraps round to a
+/// Enforce 0 <= x < 2^bits. A difference that went below zero wraps round to a
 /// number of about 254 bits, so this is also how the circuit compares.
-fn enforce_u64(cs: &ConstraintSystemRef<Fr>, x: &FpVar<Fr>) -> Result<(), SynthesisError> {
+fn enforce_fits(cs: &ConstraintSystemRef<Fr>, x: &FpVar<Fr>, bits: usize) -> Result<(), SynthesisError> {
     // While the keys are made there is no value yet: any will do.
-    let value = x.value().map(|v| v.into_bigint().0[0]).unwrap_or(0);
-    number(&witness_bits(cs, value, 64)?).enforce_equal(x)
+    let value = x.value().map(|v| v.into_bigint().0).map(|l| l[0] as u128 | (l[1] as u128) << 64).unwrap_or(0);
+    number(&witness_bits(cs, value, bits)?).enforce_equal(x)
 }
 
-impl ConstraintSynthesizer<Fr> for Auction {
+/// Whether `x <= limit`, for two numbers known to be below 2^bits.
+fn is_within(cs: &ConstraintSystemRef<Fr>, x: &FpVar<Fr>, limit: &FpVar<Fr>, bits: usize, value: bool) -> Result<FpVar<Fr>, SynthesisError> {
+    let within: FpVar<Fr> = Boolean::new_witness(cs.clone(), || Ok(value))?.into();
+    let room = limit - x;
+    // within: limit - x is not below zero. Otherwise: x - limit - 1 is not.
+    let shown = &within * (&room + &room + FpVar::one()) - &room - FpVar::one();
+    enforce_fits(cs, &shown, bits)?;
+    Ok(within)
+}
+
+fn sum<'a>(of: impl IntoIterator<Item = &'a FpVar<Fr>>) -> FpVar<Fr> {
+    of.into_iter().fold(FpVar::zero(), |a, x| a + x)
+}
+
+impl ConstraintSynthesizer<Fr> for Award {
     fn generate_constraints(self, cs: ConstraintSystemRef<Fr>) -> Result<(), SynthesisError> {
         let public: Vec<FpVar<Fr>> = self
             .public_inputs()
             .into_iter()
             .map(|v| FpVar::new_input(cs.clone(), || Ok(v)))
             .collect::<Result<_, _>>()?;
-        let tag = &public[0];
-        let commitments = &public[3..3 + SLOTS];
-        let [mask, winner, clearing, max_price] = &public[3 + SLOTS..] else { unreachable!() };
+        let (tag, rest) = public.split_first().unwrap();
+        let (bidders, rest) = rest.split_at(SLOTS / 4);
+        let (commitments, rest) = rest.split_at(SLOTS);
+        let [mask, budget_commitment, budget, terms, winner, winning_offer] = rest else { unreachable!() };
+
+        // The client's budget opens its commitment. The contract keeps it below 2^64, like the time limit below 2^32.
+        let salt = FpVar::new_witness(cs.clone(), || Ok(self.terms.budget_salt))?;
+        poseidon::hash4_var([&FpVar::zero(), &FpVar::constant(Fr::from(CLIENT)), budget, &salt])?.enforce_equal(budget_commitment)?;
+
+        // The time limit and the weights, unpacked.
+        let [w_price, w_rating, w_time] = self.terms.weights.map(u128::from);
+        let packed = self.terms.max_time as u128 | w_price << 32 | w_rating << 40 | w_time << 48;
+        let bits = witness_bits(&cs, packed, 56)?;
+        number(&bits).enforce_equal(terms)?;
+        let max_time = number(&bits[..32]);
+        let (w_price, w_rating, w_time) = (number(&bits[32..40]), number(&bits[40..48]), number(&bits[48..]));
+
+        // What a unit of price, rating and time is worth in a score.
+        let thousand = Fr::from(MAX_RATING);
+        let per_price = &w_price * &max_time * thousand;
+        let per_rating = &w_rating * (budget * &max_time);
+        let per_time = &w_time * budget * thousand;
 
         // Which slots take part.
         let opened: Vec<Boolean<Fr>> = self
@@ -187,90 +294,71 @@ impl ConstraintSynthesizer<Fr> for Auction {
             .collect::<Result<_, _>>()?;
         number(&opened).enforce_equal(mask)?;
 
-        // The bidders' ids, unpacked.
+        // The bidders' ids and ratings, unpacked.
         let mut ids = Vec::with_capacity(SLOTS);
-        for (half, packed) in self.slots.chunks(4).zip(&public[1..3]) {
-            let mut all = Vec::with_capacity(128);
-            for slot in half {
-                let bits = witness_bits(&cs, host_id_of(slot) as u64, 32)?;
-                ids.push(number(&bits));
+        let mut ratings = Vec::with_capacity(SLOTS);
+        for (four, packed) in self.slots.chunks(4).zip(bidders) {
+            let mut all = Vec::with_capacity(192);
+            for slot in four {
+                let (id, rating) = who(slot);
+                let bits = witness_bits(&cs, id as u128 | (rating as u128) << 32, 48)?;
+                ids.push(number(&bits[..32]));
+                ratings.push(number(&bits[32..]));
                 all.extend(bits);
             }
             number(&all).enforce_equal(packed)?;
         }
 
-        // Every bid that takes part opens its commitment, to a price of 64 bits.
-        let mut prices = Vec::with_capacity(SLOTS);
+        // Every bid that takes part opens its commitment. `able` is 1 if it is also within the client's limits.
+        let mut offers = Vec::with_capacity(SLOTS);
+        let mut scores = Vec::with_capacity(SLOTS);
+        let mut able = Vec::with_capacity(SLOTS);
         for (i, slot) in self.slots.iter().enumerate() {
-            let (price, salt) = if let Slot::Opened(b) = slot { (b.price, b.salt) } else { (0, Fr::zero()) };
-            let price = number(&witness_bits(&cs, price, 64)?);
+            let (offer, salt) = if let Slot::Opened(b) = slot { (b.offer, b.salt) } else { (Offer::default(), Fr::zero()) };
+            let bits = witness_bits(&cs, offer.price as u128 | (offer.time as u128) << 64, 96)?;
+            let (offer_n, price, time) = (number(&bits), number(&bits[..64]), number(&bits[64..]));
             let salt = FpVar::new_witness(cs.clone(), || Ok(salt))?;
-            let opens_to = poseidon::hash4_var([tag, &ids[i], &price, &salt])?;
-            // opened * (opens_to - commitment) = 0
-            (opens_to - &commitments[i]).mul_equals(&opened[i].clone().into(), &FpVar::zero())?;
-            prices.push(price);
+            let opens_to = poseidon::hash4_var([tag, &ids[i], &offer_n, &salt])?;
+            let takes_part: FpVar<Fr> = opened[i].clone().into();
+            // takes_part * (opens_to - commitment) = 0
+            (opens_to - &commitments[i]).mul_equals(&takes_part, &FpVar::zero())?;
+
+            let affordable = is_within(&cs, &price, budget, 64, offer.price <= self.terms.budget)?;
+            let in_time = is_within(&cs, &time, &max_time, 32, offer.time <= self.terms.max_time)?;
+            able.push(&takes_part * &affordable * &in_time);
+            scores.push(&per_price * (budget - &price) + &per_rating * &ratings[i] + &per_time * (&max_time - &time));
+            offers.push(offer_n);
         }
 
-        // One winner, who takes part, or none.
-        let wins: Vec<Boolean<Fr>> = (0..=SLOTS)
-            .map(|i| Boolean::new_witness(cs.clone(), || Ok(self.outcome.winner as usize == i)))
+        // One winner, who is able, or none.
+        let wins: Vec<FpVar<Fr>> = (0..=SLOTS)
+            .map(|i| Boolean::new_witness(cs.clone(), || Ok(self.winner as usize == i)).map(FpVar::from))
             .collect::<Result<_, _>>()?;
-        let wins_n: Vec<FpVar<Fr>> = wins.iter().map(|b| b.clone().into()).collect();
-        let nobody = &wins_n[SLOTS];
-        wins_n.iter().fold(FpVar::zero(), |a, w| a + w).enforce_equal(&FpVar::one())?;
-        wins_n.iter().enumerate().fold(FpVar::zero(), |a, (i, w)| a + w * Fr::from(i as u64)).enforce_equal(winner)?;
+        sum(&wins).enforce_equal(&FpVar::one())?;
+        wins.iter().enumerate().fold(FpVar::zero(), |a, (i, w)| a + w * Fr::from(i as u64)).enforce_equal(winner)?;
         for i in 0..SLOTS {
-            // wins * (1 - opened) = 0
-            let left_out: FpVar<Fr> = FpVar::one() - FpVar::from(opened[i].clone());
-            wins_n[i].mul_equals(&left_out, &FpVar::zero())?;
+            wins[i].mul_equals(&(FpVar::one() - &able[i]), &FpVar::zero())?;
         }
+        // "None" only if there is really nobody.
+        wins[SLOTS].mul_equals(&sum(&able), &FpVar::zero())?;
 
-        // What the others are compared with: the winning price, or the maximum if nobody won.
-        let mut base = nobody * max_price;
-        for i in 0..SLOTS {
-            base += &wins_n[i] * &prices[i];
-        }
-        enforce_u64(&cs, &(max_price - &base))?;
+        // What the operator shows is the winner's own offer (0 without a winner).
+        (0..SLOTS).fold(FpVar::zero(), |a, i| a + &wins[i] * &offers[i]).enforce_equal(winning_offer)?;
 
-        // `rivals[i]` is 1 for a bid that takes part and did not win.
-        let rivals: Vec<FpVar<Fr>> = (0..SLOTS).map(|i| FpVar::from(opened[i].clone()) - &wins_n[i]).collect();
+        // No other able bid scores better, nor the same if it came earlier.
+        let best = (0..SLOTS).fold(FpVar::zero(), |a, i| a + &wins[i] * &scores[i]);
         for i in 0..SLOTS {
-            // A rival is above the winner, or level with it if it came later. If nobody won, all are above the maximum.
-            let must_beat_ties = wins_n[i + 1..].iter().fold(FpVar::zero(), |a, w| a + w);
-            enforce_u64(&cs, &(&rivals[i] * (&prices[i] - &base - must_beat_ties)))?;
-            // And no rival asked for less than the clearing price.
-            enforce_u64(&cs, &(&rivals[i] * (&prices[i] - clearing)))?;
+            let rival = &able[i] - &wins[i];
+            let earlier = sum(&wins[i + 1..SLOTS]);
+            enforce_fits(&cs, &(&rival * (&best - &scores[i] - earlier)), SCORE_BITS)?;
         }
-        enforce_u64(&cs, &(max_price - clearing))?;
-
-        // The clearing price is a real one: some rival's, or the maximum. Without a winner it is 0.
-        let source = self.price_source();
-        let from: Vec<Boolean<Fr>> = (0..=SLOTS).map(|i| Boolean::new_witness(cs.clone(), || Ok(source == Some(i)))).collect::<Result<_, _>>()?;
-        let from_n: Vec<FpVar<Fr>> = from.iter().map(|b| b.clone().into()).collect();
-        from_n.iter().fold(FpVar::zero(), |a, s| a + s).enforce_equal(&(FpVar::one() - nobody))?;
-        let mut price = &from_n[SLOTS] * max_price;
-        for i in 0..SLOTS {
-            from_n[i].mul_equals(&(FpVar::one() - &rivals[i]), &FpVar::zero())?;
-            price += &from_n[i] * &prices[i];
-        }
-        price.enforce_equal(clearing)
+        Ok(())
     }
 }
 
-impl Auction {
-    /// Where the clearing price came from: a rival's slot, or `SLOTS` for the maximum.
-    fn price_source(&self) -> Option<usize> {
-        if self.outcome.winner == NO_WINNER {
-            return None;
-        }
-        let rival = self.slots.iter().enumerate().find(|(i, s)| *i != self.outcome.winner as usize && matches!(s, Slot::Opened(b) if b.price == self.outcome.price));
-        Some(rival.map_or(SLOTS, |(i, _)| i))
-    }
-}
-
-/// An auction for making the keys: only its shape counts.
-pub fn blank() -> Auction {
-    Auction::cleared(Fr::zero(), 0, [Slot::Empty; SLOTS])
+/// An award for making the keys: only its shape counts.
+pub fn blank() -> Award {
+    Award::by_the_rules(Fr::zero(), Terms::default(), [Slot::Empty; SLOTS])
 }
 
 /// 32 bytes, highest first, as a field element. None if they stand for a number that is too large.

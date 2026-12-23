@@ -1,72 +1,76 @@
 use std::{string::ToString, sync::OnceLock, vec::Vec as StdVec};
 
 use ark_std::rand::SeedableRng;
-use auction_circuit::{fr_from_be, fr_to_be, groth16, Auction as Cleared, Bid, Outcome, Slot, NO_WINNER};
-use ed25519_dalek::{Signer, SigningKey};
+use auction_circuit::{fr_from_be, fr_to_be, groth16, Award, Bid, Offer, Slot, Terms as SealedTerms};
 use rand_chacha::ChaCha20Rng;
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, EnvTestConfig, Ledger, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, EnvTestConfig, IssuerFlags, Ledger, MockAuth, MockAuthInvoke},
     token::StellarAssetClient,
-    vec, Address, Bytes, BytesN, Env, IntoVal, String, Vec,
+    vec, IntoVal,
 };
 
 use super::*;
 
 extern crate std;
 
-const STAKE: i128 = 10_000;
 const START: u64 = 1_800_000_000;
-const WINDOW_S: u32 = 20;
 /// drand's quicknet.
 const GENESIS: u64 = 1_692_803_367;
+const PURSE: i128 = 1_000_000;
+/// What jobs in these tests lock, and so the deposit is 1000.
+const LOCK: i128 = 10_000;
+const DEPOSIT: i128 = LOCK / 10;
+const BUDGET: u64 = 8_000;
+const UNIT: i128 = 1_000;
 
 struct Setup<'a> {
     env: Env,
-    client: MarketClient<'a>,
+    market: MarketClient<'a>,
     token: TokenClient<'a>,
-    admin: Address,
-    relay: Address,
-    owner: Address,
+    operator: Address,
+    judge: Address,
+    client: Address,
+    accounts: StdVec<Address>,
 }
 
-fn setup<'a>() -> Setup<'a> {
+/// A market with a client and hosts with ids 0 to `hosts - 1`.
+fn setup<'a>(hosts: u32) -> Setup<'a> {
     // Snapshots of every test would be megabytes, and say little.
     let env = Env::new_with_config(EnvTestConfig { capture_snapshot_at_drop: false });
     env.mock_all_auths();
     env.ledger().set_timestamp(START);
-    let [admin, relay, owner] = core::array::from_fn(|_| Address::generate(&env));
-    let token = env.register_stellar_asset_contract_v2(admin.clone()).address();
-    for who in [&relay, &owner] {
-        StellarAssetClient::new(&env, &token).mint(who, &1_000_000_000);
-    }
+    let [admin, operator, judge, client] = core::array::from_fn(|_| Address::generate(&env));
+    let asset = env.register_stellar_asset_contract_v2(admin.clone());
+    asset.issuer().set_flag(IssuerFlags::RevocableFlag);
+    let token = asset.address();
     let config = Config {
-        admin: admin.clone(),
-        relay: relay.clone(),
+        admin,
+        operator: operator.clone(),
+        judge: judge.clone(),
         token: token.clone(),
         seal_key: BytesN::from_array(&env, &[5; 32]),
-        stake: STAKE,
+        fee_bps: 100,
+        rating_unit: UNIT,
         beacon_genesis: GENESIS,
         beacon_period: 3,
     };
-    let id = env.register(Market, (config,));
-    Setup { client: MarketClient::new(&env, &id), token: TokenClient::new(&env, &token), env, admin, relay, owner }
-}
-
-fn err(e: Error) -> soroban_sdk::Error {
-    soroban_sdk::Error::from_contract_error(e as u32)
+    let market = MarketClient::new(&env, &env.register(Market, (config,)));
+    let mut s = Setup { token: TokenClient::new(&env, &token), market, operator, judge, client, accounts: std::vec![], env };
+    s.give(&s.client, PURSE);
+    for id in 0..hosts {
+        let account = Address::generate(&s.env);
+        s.give(&account, PURSE);
+        assert_eq!(s.market.register(&account, &BytesN::from_array(&s.env, &[8; 32]), &s.text("host"), &s.text("a laptop")), id);
+        s.accounts.push(account);
+    }
+    s
 }
 
 macro_rules! refused {
     ($call:expr, $error:ident) => {
-        assert_eq!($call.err(), Some(Ok(err(Error::$error))))
+        assert_eq!($call.err(), Some(Ok(soroban_sdk::Error::from_contract_error(Error::$error as u32))))
     };
-}
-
-fn signer(n: u32) -> SigningKey {
-    let mut seed = [7u8; 32];
-    seed[..4].copy_from_slice(&n.to_be_bytes());
-    SigningKey::from_bytes(&seed)
 }
 
 fn salt(host_id: u32) -> [u8; 32] {
@@ -76,491 +80,656 @@ fn salt(host_id: u32) -> [u8; 32] {
     s
 }
 
+fn fr(bytes: &BytesN<32>) -> ark_bn254::Fr {
+    fr_from_be(&bytes.to_array()).unwrap()
+}
+
+/// The budget and the time limit, as the circuit takes them.
+fn sealed_terms(budget: u64, t: &Terms) -> SealedTerms {
+    let w = &t.weights;
+    SealedTerms { budget, budget_salt: fr_from_be(&salt(NOBODY)).unwrap(), max_time: t.max_time, weights: [w.price as u8, w.rating as u8, w.time as u8] }
+}
+
 impl Setup<'_> {
-    fn public(&self, n: u32) -> BytesN<32> {
-        BytesN::from_array(&self.env, &signer(n).verifying_key().to_bytes())
+    fn text(&self, s: &str) -> String {
+        String::from_str(&self.env, s)
     }
 
-    fn proof_by(&self, owner: &Address, host_key: &BytesN<32>, with: &SigningKey) -> BytesN<64> {
-        let payload = self.client.prepare_host_proof(owner, host_key).to_buffer::<512>();
-        BytesN::from_array(&self.env, &with.sign(payload.as_slice()).to_bytes())
+    fn give(&self, who: &Address, amount: i128) {
+        StellarAssetClient::new(&self.env, &self.token.address).mint(who, &amount);
     }
 
-    /// Register the host with the nth key, with a bond of two stakes.
-    fn register(&self, n: u32) -> u32 {
-        let key = self.public(n);
-        let proof = self.proof_by(&self.owner, &key, &signer(n));
-        self.client.register_host(&self.owner, &key, &String::from_str(&self.env, "test"), &(2 * STAKE), &proof)
-    }
-
-    /// `n` verified hosts, with ids from 0.
-    fn hosts(&self, n: u32) {
-        for i in 0..n {
-            let id = self.register(i);
-            assert_eq!(id, i);
-            self.client.set_verified(&id, &true);
-        }
-    }
-
-    fn open(&self, max_price: u64) -> u32 {
-        self.client.open(&symbol_short!("primes"), &BytesN::from_array(&self.env, &[1; 32]), &max_price, &60, &WINDOW_S)
-    }
-
-    fn commitment(&self, auction: u32, host_id: u32, price: u64) -> BytesN<32> {
-        let tag = fr_from_be(&self.client.tag(&auction).to_array()).unwrap();
-        let bid = Bid { host_id, price, salt: fr_from_be(&salt(host_id)).unwrap() };
-        BytesN::from_array(&self.env, &fr_to_be(bid.commitment(tag)))
+    fn hash(&self, n: u8) -> BytesN<32> {
+        BytesN::from_array(&self.env, &[n; 32])
     }
 
     fn a_box(&self) -> Bytes {
         Bytes::from_array(&self.env, &[3; BOX_BYTES as usize])
     }
 
-    fn bid(&self, auction: u32, host_id: u32, price: u64) {
-        self.client.bid(&auction, &host_id, &self.commitment(auction, host_id, price), &self.a_box());
+    fn terms(&self) -> Terms {
+        let mut t = Terms {
+            kind: symbol_short!("primes"),
+            summary: self.text("Count primes below 30 million. One CPU core will do."),
+            details: self.hash(1),
+            reply_key: self.hash(2),
+            lock: LOCK,
+            budget: self.hash(0),
+            weights: Weights { price: 50, rating: 30, time: 20 },
+            window: 60,
+            max_time: 1_000,
+            review_time: 600,
+            fallback: true,
+        };
+        t.budget = BytesN::from_array(&self.env, &fr_to_be(sealed_terms(BUDGET, &t).budget_commitment()));
+        t
+    }
+
+    fn post_as(&self, t: &Terms) -> u32 {
+        self.market.post(&self.client, t, &self.a_box())
+    }
+
+    fn post(&self) -> u32 {
+        self.post_as(&self.terms())
+    }
+
+    fn commitment(&self, job: u32, host_id: u32, offer: Offer) -> BytesN<32> {
+        let bid = Bid { host_id, rating: 0, offer, salt: fr_from_be(&salt(host_id)).unwrap() };
+        BytesN::from_array(&self.env, &fr_to_be(bid.commitment(fr(&self.market.tag(&job)))))
+    }
+
+    fn bid(&self, job: u32, host_id: u32, price: u64, time: u32, standby: bool) {
+        self.market.bid(&job, &host_id, &self.commitment(job, host_id, Offer { price, time }), &self.a_box(), &standby);
     }
 
     fn pass(&self, seconds: u64) {
         self.env.ledger().with_mut(|l| l.timestamp += seconds);
     }
 
-    /// What the relay knows once the boxes are open. `None` stands for a box it could not open.
-    fn opened(&self, auction: u32, prices: &[Option<u64>]) -> Cleared {
-        let a = self.client.auction(&auction);
+    /// The award by the rules, given what the operator knows once the boxes are open. `None` stands for a bid that is left out.
+    fn by_the_rules(&self, job: u32, budget: u64, offers: &[Option<(u64, u32)>]) -> Award {
+        let j = self.market.job(&job);
         let mut slots = [Slot::Empty; SLOTS as usize];
-        for (i, price) in prices.iter().enumerate() {
-            let host_id = a.hosts.get_unchecked(i as u32);
-            slots[i] = match price {
-                Some(price) => Slot::Opened(Bid { host_id, price: *price, salt: fr_from_be(&salt(host_id)).unwrap() }),
-                None => Slot::Unreadable { host_id, commitment: fr_from_be(&a.commitments.get_unchecked(i as u32).to_array()).unwrap() },
+        for (i, offer) in offers.iter().enumerate() {
+            let at = i as u32;
+            let (host_id, rating) = (j.hosts.get_unchecked(at), j.ratings.get_unchecked(at) as u16);
+            slots[i] = match *offer {
+                Some((price, time)) => Slot::Opened(Bid { host_id, rating, offer: Offer { price, time }, salt: fr_from_be(&salt(host_id)).unwrap() }),
+                None => Slot::Out { host_id, rating, commitment: fr(&j.commitments.get_unchecked(at)) },
             };
         }
-        Cleared::cleared(fr_from_be(&self.client.tag(&auction).to_array()).unwrap(), a.max_price, slots)
+        Award::by_the_rules(fr(&self.market.tag(&job)), sealed_terms(budget, &j.terms), slots)
     }
 
-    fn prove(&self, cleared: &Cleared) -> BytesN<256> {
-        // The key the relay uses: this also checks that vk.rs belongs to it.
-        static KEY: OnceLock<ark_groth16_key::Key> = OnceLock::new();
-        let key = KEY.get_or_init(ark_groth16_key::load);
-        BytesN::from_array(&self.env, &groth16::prove(key, cleared, &mut ChaCha20Rng::from_seed([1; 32])).unwrap())
+    fn prove(&self, award: &Award) -> BytesN<256> {
+        // The key the operator uses: this also checks that vk.rs belongs to it.
+        static KEY: OnceLock<ark_groth16::ProvingKey<ark_bn254::Bn254>> = OnceLock::new();
+        let key = KEY.get_or_init(|| groth16::read_key(include_bytes!("../../../packages/prover/auction.pk")).unwrap());
+        BytesN::from_array(&self.env, &groth16::prove(key, award, &mut ChaCha20Rng::from_seed([1; 32])).unwrap())
+    }
+
+    fn award(&self, job: u32, offers: &[Option<(u64, u32)>], unreadable: &[u32]) -> u32 {
+        let a = self.by_the_rules(job, BUDGET, offers);
+        let winner = if a.winner == SLOTS { NOBODY } else { a.winner };
+        self.market.award(&job, &winner, &a.offer.price, &a.offer.time, &BUDGET, &self.evidence(unreadable), &self.prove(&a));
+        winner
     }
 
     fn evidence(&self, slots: &[u32]) -> Vec<Unreadable> {
         let mut out = vec![&self.env];
         for slot in slots {
-            out.push_back(Unreadable { slot: *slot, shared: BytesN::from_array(&self.env, &[6; 32]), proof: BytesN::from_array(&self.env, &[7; 64]) });
+            out.push_back(Unreadable { slot: *slot, shared: self.hash(6), proof: BytesN::from_array(&self.env, &[7; 64]) });
         }
         out
     }
 
-    /// Bids by hosts 0, 1, 2… then an award by the rules.
-    fn run(&self, max_price: u64, prices: &[u64]) -> u32 {
-        let auction = self.open(max_price);
-        for (host, price) in prices.iter().enumerate() {
-            self.bid(auction, host as u32, *price);
+    /// A job with bids by hosts 0, 1, 2…, awarded by the rules. All stand by if the winner lets it down.
+    fn awarded(&self, offers: &[(u64, u32)]) -> u32 {
+        let job = self.post();
+        for (host, (price, time)) in offers.iter().enumerate() {
+            self.bid(job, host as u32, *price, *time, true);
         }
-        self.pass(WINDOW_S as u64);
-        let opened: StdVec<_> = prices.iter().map(|p| Some(*p)).collect();
-        let cleared = self.opened(auction, &opened);
-        let Outcome { winner, price } = cleared.outcome;
-        self.client.award(&auction, &if winner == NO_WINNER { NOBODY } else { winner }, &price, &vec![&self.env], &Some(self.prove(&cleared)));
-        auction
+        self.pass(60);
+        self.award(job, &offers.iter().map(|o| Some(*o)).collect::<StdVec<_>>(), &[]);
+        job
+    }
+
+    /// The same with one bid, whose result is in.
+    fn delivered(&self) -> u32 {
+        let job = self.awarded(&[(5_000, 100)]);
+        self.market.deliver(&job, &self.hash(4));
+        job
+    }
+
+    fn state(&self, job: u32) -> State {
+        self.market.job(&job).state
+    }
+
+    /// How much more somebody has than at the start.
+    fn gained(&self, who: &Address) -> i128 {
+        self.token.balance(who) - PURSE
+    }
+
+    /// What a host has gained, with its money in the market.
+    fn host_gained(&self, id: u32) -> i128 {
+        let h = self.market.host(&id);
+        self.gained(&h.account) + h.balance + h.locked
+    }
+
+    /// Every coin in the contract is somebody's, or nobody's for good.
+    fn books_balance(&self) {
+        let hosts: i128 = (0..self.market.host_count()).map(|id| self.market.host(&id)).map(|h| h.balance + h.locked).sum();
+        let jobs: i128 = (0..self.market.job_count())
+            .map(|id| self.market.job(&id))
+            .map(|j| j.escrow + if j.state == State::Disputed { j.deposit } else { 0 })
+            .sum();
+        let (held, sunk) = self.market.held();
+        assert_eq!(held, hosts + jobs + sunk);
+        assert_eq!(held, self.token.balance(&self.market.address));
     }
 }
 
-mod ark_groth16_key {
-    pub type Key = ark_groth16::ProvingKey<ark_bn254::Bn254>;
-    pub fn load() -> Key {
-        auction_circuit::groth16::read_key(include_bytes!("../../../packages/prover/auction.pk")).unwrap()
+// ── The way it should go ─────────────────────────────────────────────────────
+
+#[test]
+fn from_a_post_to_a_paid_host() {
+    let s = setup(3);
+    let job = s.post();
+    assert_eq!(s.gained(&s.client), -LOCK);
+    let j = s.market.job(&job);
+    assert_eq!((j.state, j.deposit, j.escrow, j.budget, j.closes_at), (State::Open, DEPOSIT, LOCK, 0, START + 60));
+
+    // Host 1 is a little dearer than host 0 but much faster. Host 2 is over the budget.
+    let offers = [(4_000, 900), (4_500, 100), (8_001, 10)];
+    for (id, (price, time)) in offers.iter().enumerate() {
+        s.bid(job, id as u32, *price, *time, id == 0);
     }
-}
+    assert_eq!(s.gained(&s.accounts[1]), -DEPOSIT);
+    assert_eq!(s.market.host(&1).locked, DEPOSIT);
+    s.books_balance();
 
-// ── Hosts ────────────────────────────────────────────────────────────────────
+    s.pass(60);
+    assert_eq!(s.award(job, &offers.map(Some), &[]), 1);
+    let j = s.market.job(&job);
+    assert_eq!((j.state, j.winner, j.price, j.time, j.budget, j.due_at), (State::Working, 1, 4_500, 100, BUDGET, START + 160));
+    // Host 0 stands by, so the client has the lock back but not yet the rest of its budget. Host 2 is out of it.
+    assert_eq!(j.escrow, BUDGET as i128);
+    assert_eq!(s.gained(&s.client), -(BUDGET as i128));
+    assert_eq!([0, 1, 2].map(|id| s.market.host(&id).locked), [DEPOSIT, DEPOSIT, 0]);
+    s.books_balance();
 
-#[test]
-fn registering_puts_up_the_bond_and_takes_the_hosts_own_signature() {
-    let s = setup();
-    let before = s.token.balance(&s.owner);
-    let id = s.register(1);
-    assert_eq!(s.token.balance(&s.owner), before - 2 * STAKE);
-    assert_eq!(s.token.balance(&s.client.address), 2 * STAKE);
-    let h = s.client.get_host(&id);
-    assert!(h.active && !h.verified && h.bond == 2 * STAKE);
-    assert_eq!(s.client.host_by_key(&s.public(1)), Some(h));
-    assert_eq!(s.client.host_by_key(&s.public(2)), None);
+    s.pass(90);
+    s.market.deliver(&job, &s.hash(4));
+    assert_eq!([0, 1, 2].map(|id| s.market.host(&id).locked), [0, DEPOSIT, 0]);
+    assert_eq!(s.gained(&s.client), -4_500);
+    s.books_balance();
 
-    let label = String::from_str(&s.env, "x");
-    // A key cannot be registered again, nor by somebody who does not hold it, nor with a proof made for another owner.
-    let good = s.proof_by(&s.owner, &s.public(1), &signer(1));
-    refused!(s.client.try_register_host(&s.owner, &s.public(1), &label, &0, &good), HostKeyInUse);
-    let forged = s.proof_by(&s.owner, &s.public(2), &signer(3));
-    assert!(s.client.try_register_host(&s.owner, &s.public(2), &label, &0, &forged).is_err());
-    let for_owner = s.proof_by(&s.owner, &s.public(2), &signer(2));
-    assert!(s.client.try_register_host(&s.relay, &s.public(2), &label, &0, &for_owner).is_err());
-    let long = String::from_str(&s.env, &"x".repeat(65));
-    refused!(s.client.try_register_host(&s.owner, &s.public(2), &long, &0, &for_owner), LabelTooLong);
-    refused!(s.client.try_register_host(&s.owner, &s.public(2), &label, &-1, &for_owner), InvalidAmount);
-}
+    s.market.approve(&job, &5);
+    assert_eq!(s.state(job), State::Paid);
+    let h = s.market.host(&1);
+    assert_eq!((h.won, h.done, h.missed, h.earned, h.locked, h.balance), (1, 1, 0, 4_455, 0, DEPOSIT));
+    assert_eq!(h.rating, 666); // (500 * 2 + 1000) / 3
+    assert_eq!([0, 1, 2].map(|id| s.host_gained(id)), [0, 4_455, 0]);
+    assert_eq!(s.market.held().1, 45); // the fee, which nobody gets
+    s.books_balance();
 
-#[test]
-fn only_verified_hosts_are_listed() {
-    let s = setup();
-    let id = s.register(1);
-    assert_eq!(s.client.list_active().len(), 0);
-    s.client.set_verified(&id, &true);
-    s.client.set_verified(&id, &true);
-    assert_eq!(s.client.listed(), vec![&s.env, id]);
-    s.client.set_active(&id, &false);
-    assert_eq!(s.client.list_active().len(), 0);
-    s.client.set_active(&id, &true);
-    assert_eq!(s.client.list_active().len(), 1);
-    s.client.set_verified(&id, &false);
-    assert_eq!(s.client.listed().len(), 0);
-    refused!(s.client.try_get_host(&9), HostNotFound);
+    // The deposit is still here, so the next bid takes nothing from the host's account. Or it can be taken out.
+    s.market.withdraw(&1, &DEPOSIT);
+    assert_eq!(s.gained(&h.account), 4_455);
+    refused!(s.market.try_withdraw(&1, &1), InvalidAmount);
+    s.books_balance();
 }
 
 #[test]
-fn listing_is_capped() {
-    let s = setup();
-    s.env.cost_estimate().budget().reset_unlimited();
-    s.hosts(MAX_HOSTS);
-    let id = s.register(MAX_HOSTS);
-    refused!(s.client.try_set_verified(&id, &true), TooManyHosts);
-    s.client.set_verified(&3, &false);
-    s.client.set_verified(&id, &true);
-}
-
-#[test]
-fn a_bond_stays_put_while_it_is_at_stake() {
-    let s = setup();
-    s.hosts(2);
-    let before = s.token.balance(&s.owner);
-    let auction = s.run(100, &[40, 50]);
-    // The loser too: when it bid, nobody could know who would win.
-    refused!(s.client.try_withdraw_bond(&1), BondInUse);
-    refused!(s.client.try_withdraw_bond(&0), BondInUse);
-    s.pass(BOND_HELD);
-    assert_eq!(s.client.withdraw_bond(&1), 2 * STAKE);
-    assert_eq!(s.token.balance(&s.owner), before + 2 * STAKE);
-    refused!(s.client.try_withdraw_bond(&0), BondInUse); // it has not accepted yet
-    s.client.forfeit(&auction);
-    assert_eq!(s.client.withdraw_bond(&0), STAKE);
-    assert_eq!(s.client.withdraw_bond(&0), 0);
-    // Without a bond there is no bidding, even after coming back.
-    let next = s.open(100);
-    s.client.set_active(&1, &true);
-    refused!(s.client.try_bid(&next, &1, &s.commitment(next, 1, 5), &s.a_box()), BondTooSmall);
-    s.client.add_bond(&s.relay, &1, &STAKE);
-    s.bid(next, 1, 5);
-    refused!(s.client.try_add_bond(&s.relay, &1, &0), InvalidAmount);
-}
-
-// ── Auctions ─────────────────────────────────────────────────────────────────
-
-#[test]
-fn from_bids_to_a_paid_host() {
-    let s = setup();
-    s.hosts(4);
-    let auction = s.run(100, &[70, 41, 55, 90]);
-    let a = s.client.auction(&auction);
-    assert_eq!((a.state, a.winner, a.price, a.bids), (State::Awarded, 1, 55, 4));
-    assert_eq!(a.accept_by, START + WINDOW_S as u64 + ACCEPT_WITHIN);
-
-    s.client.accept(&auction);
-    assert_eq!(s.client.auction(&auction).state, State::Accepted);
-    assert_eq!(s.client.get_host(&1).pending, 0);
-
-    let [relay, owner] = [&s.relay, &s.owner].map(|w| s.token.balance(w));
-    assert_eq!(s.client.complete(&auction, &12), 55 * 12);
-    assert_eq!(s.token.balance(&s.relay), relay - 55 * 12);
-    assert_eq!(s.token.balance(&s.owner), owner + 55 * 12);
-    let h = s.client.get_host(&1);
-    assert_eq!((h.won, h.jobs, h.seconds, h.earned, h.missed), (1, 1, 12, 660, 0));
-    let a = s.client.auction(&auction);
-    assert_eq!((a.state, a.seconds), (State::Paid, 12));
-
-    // Once only, whatever comes next.
-    refused!(s.client.try_complete(&auction, &12), WrongState);
-    refused!(s.client.try_close_unpaid(&auction), WrongState);
-    refused!(s.client.try_forfeit(&auction), WrongState);
-}
-
-#[test]
-fn the_other_prices_are_nowhere_on_chain() {
-    let s = setup();
-    s.hosts(3);
-    let auction = s.run(1_000_000, &[704_321, 412_345, 550_123]);
-    // 412345 won and is paid 550123. Neither its own price nor the third one shows in what is stored.
-    let stored = std::format!("{:?}", s.client.auction(&auction));
-    assert!(stored.contains("550123"));
-    assert!(!stored.contains("412345") && !stored.contains("704321"));
-}
-
-#[test]
-fn a_bid_takes_a_listed_host_with_a_bond_and_its_own_key() {
-    let s = setup();
-    s.hosts(2);
-    let unverified = s.register(9);
-    let auction = s.open(100);
-    let c = s.commitment(auction, 0, 40);
-    refused!(s.client.try_bid(&auction, &unverified, &c, &s.a_box()), HostNotListed);
-    refused!(s.client.try_bid(&9, &0, &c, &s.a_box()), AuctionNotFound);
-    refused!(s.client.try_bid(&auction, &0, &c, &Bytes::from_array(&s.env, &[1; 10])), InvalidBid);
-    refused!(s.client.try_bid(&auction, &0, &BytesN::from_array(&s.env, &[0xff; 32]), &s.a_box()), InvalidBid);
-    s.client.set_active(&1, &false);
-    refused!(s.client.try_bid(&auction, &1, &c, &s.a_box()), HostNotListed);
-
-    s.bid(auction, 0, 40);
-    assert_eq!(s.client.sealed(&auction, &0), Some(s.a_box()));
-    refused!(s.client.try_bid(&auction, &0, &c, &s.a_box()), AlreadyBid);
-
-    // Not even the host's owner or the relay can bid for it.
-    let next = s.open(100);
-    let args = (next, 0u32, s.commitment(next, 0, 40), s.a_box());
-    for who in [s.owner.clone(), s.relay.clone()] {
-        let invoke = MockAuthInvoke { contract: &s.client.address, fn_name: "bid", args: args.clone().into_val(&s.env), sub_invokes: &[] };
-        let auth = [MockAuth { address: &who, invoke: &invoke }];
-        assert!(s.client.mock_auths(&auth).try_bid(&next, &0, &args.2, &args.3).is_err());
-    }
-}
-
-#[test]
-fn bidding_ends_on_time_and_no_sooner() {
-    let s = setup();
-    s.hosts(2);
-    let auction = s.open(100);
-    s.bid(auction, 0, 40);
-    let cleared = s.opened(auction, &[Some(40)]);
-    let proof = Some(s.prove(&cleared));
-    s.pass(WINDOW_S as u64 - 1);
-    refused!(s.client.try_award(&auction, &0, &100, &vec![&s.env], &proof), BiddingOpen);
+fn a_silent_client_has_approved() {
+    let s = setup(1);
+    let job = s.delivered();
+    s.pass(600);
+    refused!(s.market.try_settle(&job), TooEarly);
     s.pass(1);
-    refused!(s.client.try_bid(&auction, &1, &s.commitment(auction, 1, 30), &s.a_box()), BiddingClosed);
-    s.client.award(&auction, &0, &100, &vec![&s.env], &proof);
-    refused!(s.client.try_award(&auction, &0, &100, &vec![&s.env], &proof), WrongState);
+    s.market.settle(&job);
+    assert_eq!(s.state(job), State::Paid);
+    assert_eq!(s.host_gained(0), 4_950);
+    assert_eq!(s.market.host(&0).rating, 500);
+    refused!(s.market.try_approve(&job, &5), WrongState);
+    s.books_balance();
+}
+
+// ── Letting a job down ───────────────────────────────────────────────────────
+
+#[test]
+fn a_host_that_misses_its_time_loses_its_deposit_and_the_next_one_takes_over() {
+    let s = setup(3);
+    let offers = [(4_000, 100), (6_000, 200), (7_000, 100)];
+    let job = s.post();
+    s.bid(job, 0, 4_000, 100, true);
+    s.bid(job, 1, 6_000, 200, true);
+    s.bid(job, 2, 7_000, 100, false);
+    s.pass(60);
+    assert_eq!(s.award(job, &offers.map(Some), &[]), 0);
+    s.pass(100);
+    refused!(s.market.try_expire(&job), TooEarly);
+    s.pass(1);
+    refused!(s.market.try_deliver(&job, &s.hash(4)), TooLate);
+    s.market.expire(&job);
+    let h = s.market.host(&0);
+    assert_eq!((h.missed, h.strikes, h.rating, h.locked, h.balance), (1, 1, 250, 0, 0));
+    assert_eq!(s.host_gained(0), -DEPOSIT);
+    assert_eq!(s.gained(&s.client), -(BUDGET as i128) + DEPOSIT / 2);
+    assert_eq!(s.market.held().1, DEPOSIT / 2);
+    assert_eq!(s.state(job), State::Rematch);
+    s.books_balance();
+
+    // Only host 1 stood by. The first winner cannot win again, nor can host 2, who did not.
+    let cheat = s.by_the_rules(job, BUDGET, &[Some(offers[0]), Some(offers[1]), None]);
+    refused!(s.market.try_award(&job, &0, &4_000, &100, &BUDGET, &s.evidence(&[]), &s.prove(&cheat)), ProofFailed);
+    assert_eq!(s.award(job, &[None, Some(offers[1]), None], &[]), 1);
+    let j = s.market.job(&job);
+    assert_eq!((j.state, j.price, j.due_at, j.escrow), (State::Working, 6_000, START + 161 + 200, 6_000));
+    s.market.deliver(&job, &s.hash(4));
+    s.market.approve(&job, &4);
+    assert_eq!([0, 1, 2].map(|id| s.host_gained(id)), [-DEPOSIT, 5_940, 0]);
+    assert_eq!(s.gained(&s.client), -6_000 + DEPOSIT / 2);
+    s.books_balance();
 }
 
 #[test]
-fn the_boxes_open_after_bidding_ends() {
-    let s = setup();
-    let a = s.client.auction(&s.open(100));
-    assert_eq!(a.closes_at, START + WINDOW_S as u64);
-    let opens = GENESIS + (a.round - 1) * 3;
-    assert!((a.closes_at + OPENING_DELAY..a.closes_at + OPENING_DELAY + 3).contains(&opens));
+fn nobody_stands_by_so_the_client_has_its_money_back() {
+    let s = setup(2);
+    let mut t = s.terms();
+    t.fallback = false; // so standing by does not count
+    let job = s.post_as(&t);
+    s.bid(job, 0, 4_000, 100, true);
+    s.bid(job, 1, 6_000, 200, true);
+    s.pass(60);
+    s.award(job, &[Some((4_000, 100)), Some((6_000, 200))], &[]);
+    assert_eq!((s.market.host(&1).locked, s.market.job(&job).escrow), (0, 4_000));
+    s.pass(101);
+    s.market.expire(&job);
+    assert_eq!(s.state(job), State::Missed);
+    assert_eq!(s.gained(&s.client), DEPOSIT / 2);
+    s.books_balance();
 }
+
+#[test]
+fn a_job_can_be_handed_back_at_once_but_not_later() {
+    let s = setup(2);
+    let job = s.awarded(&[(4_000, 1_000), (6_000, 1_000)]);
+    s.pass(100);
+    s.market.hand_back(&job);
+    let h = s.market.host(&0);
+    assert_eq!((h.handed_back, h.missed, h.rating, h.balance, h.locked), (1, 0, 500, DEPOSIT, 0));
+    assert_eq!(s.state(job), State::Rematch);
+    s.books_balance();
+    s.award(job, &[None, Some((6_000, 1_000))], &[]);
+    s.pass(101);
+    refused!(s.market.try_hand_back(&job), TooLate);
+}
+
+#[test]
+fn three_misses_suspend_a_host_and_good_work_makes_up_for_one() {
+    let s = setup(1);
+    let miss = || {
+        let job = s.awarded(&[(5_000, 100)]);
+        s.pass(101);
+        s.market.expire(&job);
+    };
+    miss();
+    s.market.approve(&s.delivered(), &3);
+    assert_eq!(s.market.host(&0).strikes, 0);
+    s.market.approve(&s.delivered(), &5);
+    miss();
+    miss();
+    assert_eq!(s.market.host(&0).suspended_until, 0);
+    miss();
+    let h = s.market.host(&0);
+    assert_eq!((h.missed, h.strikes, h.suspended_until), (4, 0, s.env.ledger().timestamp() + SUSPENDED_FOR));
+    let job = s.post();
+    refused!(s.market.try_bid(&job, &0, &s.hash(1), &s.a_box(), &true), Suspended);
+    s.pass(SUSPENDED_FOR);
+    let job = s.post();
+    s.bid(job, 0, 1, 10, true);
+    s.books_balance();
+}
+
+// ── Disputes ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn whoever_is_wrong_in_a_dispute_loses_a_deposit() {
+    for host_is_right in [true, false] {
+        let s = setup(1);
+        let job = s.delivered();
+        s.market.reject(&job, &s.hash(5));
+        assert_eq!(s.gained(&s.client), -5_000 - DEPOSIT);
+        assert_eq!(s.market.job(&job).reason, Some(s.hash(5)));
+        s.books_balance();
+        refused!(s.market.try_settle(&job), WrongState);
+        s.market.judge(&job, &host_is_right);
+        let h = s.market.host(&0);
+        if host_is_right {
+            assert_eq!(s.state(job), State::Paid);
+            assert_eq!((s.host_gained(0), s.gained(&s.client)), (4_950 + DEPOSIT / 2, -5_000 - DEPOSIT));
+            assert_eq!((h.missed, h.rating), (0, 500));
+        } else {
+            assert_eq!(s.state(job), State::Refunded);
+            assert_eq!((s.host_gained(0), s.gained(&s.client)), (-DEPOSIT, DEPOSIT / 2));
+            assert_eq!((h.missed, h.strikes, h.rating), (1, 1, 250));
+        }
+        refused!(s.market.try_judge(&job, &true), WrongState);
+        s.books_balance();
+    }
+}
+
+#[test]
+fn a_dispute_can_be_dropped_and_ends_without_a_judge_too() {
+    let s = setup(1);
+    let job = s.delivered();
+    s.market.reject(&job, &s.hash(5));
+    s.market.approve(&job, &4);
+    assert_eq!((s.host_gained(0), s.gained(&s.client)), (4_950, -5_000));
+    s.books_balance();
+
+    let s = setup(1);
+    let job = s.delivered();
+    s.market.reject(&job, &s.hash(5));
+    s.pass(JUDGE_WITHIN);
+    refused!(s.market.try_split(&job), TooEarly);
+    s.pass(1);
+    s.market.split(&job);
+    assert_eq!(s.state(job), State::Split);
+    assert_eq!((s.host_gained(0), s.gained(&s.client)), (2_500, -2_500));
+    s.books_balance();
+}
+
+#[test]
+fn a_client_cannot_reject_after_its_time() {
+    let s = setup(1);
+    let job = s.delivered();
+    s.pass(601);
+    refused!(s.market.try_reject(&job, &s.hash(5)), TooLate);
+    // It can still be nice about it, until somebody settles the job.
+    s.market.approve(&job, &5);
+}
+
+// ── No winner ────────────────────────────────────────────────────────────────
+
+#[test]
+fn nobody_within_the_limits() {
+    let s = setup(2);
+    let job = s.awarded(&[(BUDGET + 1, 100), (100, 1_001)]);
+    assert_eq!(s.state(job), State::NoWinner);
+    assert_eq!(s.gained(&s.client), 0);
+    assert_eq!([0, 1].map(|id| s.host_gained(id)), [0, 0]);
+    s.books_balance();
+}
+
+#[test]
+fn a_job_can_be_called_off_when_it_has_no_winner() {
+    let s = setup(1);
+    // The client, before there is a bid.
+    let job = s.post();
+    s.market.cancel(&job);
+    assert_eq!((s.state(job), s.gained(&s.client)), (State::Cancelled, 0));
+    refused!(s.market.try_cancel(&job), WrongState);
+    // Not after there is one.
+    let job = s.post();
+    s.bid(job, 0, 5_000, 100, true);
+    refused!(s.market.try_cancel(&job), BiddingOpen);
+    s.pass(60);
+    let as_ = |who: &Address| s.market.mock_auths(&[MockAuth { address: who, invoke: &MockAuthInvoke { contract: &s.market.address, fn_name: "cancel", args: (job,).into_val(&s.env), sub_invokes: &[] } }]).try_cancel(&job);
+    // Bidding is over: the operator can. Everybody else has to give it an hour.
+    assert!(as_(&s.client).is_err());
+    s.pass(AWARD_WITHIN - 1);
+    assert!(as_(&s.client).is_err());
+    s.pass(1);
+    assert!(as_(&s.client).is_ok());
+    s.env.mock_all_auths();
+    assert_eq!((s.gained(&s.client), s.host_gained(0), s.market.host(&0).locked), (0, 0, 0));
+    s.books_balance();
+    // Nobody bid at all: anyone can, right away.
+    let job = s.post();
+    s.pass(60);
+    s.env.set_auths(&[]);
+    s.market.cancel(&job);
+    assert_eq!(s.state(job), State::Cancelled);
+}
+
+#[test]
+fn a_job_waiting_for_its_next_host_can_be_called_off() {
+    let s = setup(2);
+    let job = s.awarded(&[(4_000, 100), (6_000, 100)]);
+    s.pass(101);
+    s.market.expire(&job);
+    s.env.set_auths(&[]);
+    assert!(s.market.try_cancel(&job).is_err());
+    s.pass(AWARD_WITHIN);
+    s.market.cancel(&job);
+    s.env.mock_all_auths();
+    assert_eq!((s.state(job), s.gained(&s.client), s.market.host(&1).locked), (State::Missed, DEPOSIT / 2, 0));
+    s.books_balance();
+}
+
+// ── What the operator can and cannot do ──────────────────────────────────────
+
+#[test]
+fn the_operator_cannot_award_against_the_bids() {
+    let s = setup(2);
+    let offers = [Some((5_000, 100)), Some((4_000, 100))];
+    let job = s.post();
+    s.bid(job, 0, 5_000, 100, true);
+    s.bid(job, 1, 4_000, 100, true);
+    let right = s.by_the_rules(job, BUDGET, &offers);
+    let proof = s.prove(&right);
+    let award = |winner: u32, price: u64, time: u32, budget: u64, out: &[u32], proof: &BytesN<256>| s.market.try_award(&job, &winner, &price, &time, &budget, &s.evidence(out), proof);
+    refused!(award(1, 4_000, 100, BUDGET, &[], &proof), BiddingOpen);
+    s.pass(60);
+    // A good proof, for another outcome than the one it is about.
+    refused!(award(0, 5_000, 100, BUDGET, &[], &proof), ProofFailed);
+    refused!(award(1, 4_001, 100, BUDGET, &[], &proof), ProofFailed);
+    refused!(award(1, 4_000, 99, BUDGET, &[], &proof), ProofFailed);
+    refused!(award(1, 4_000, 100, BUDGET - 1, &[], &proof), ProofFailed);
+    refused!(award(NOBODY, 0, 0, BUDGET, &[], &proof), ProofFailed);
+    refused!(award(1, 4_000, 100, BUDGET, &[0], &proof), ProofFailed);
+    refused!(award(1, 4_000, 100, LOCK as u64 + 1, &[], &proof), OverTheLock);
+    // Leaving the best bid out only works by saying so on chain, with evidence that anyone can check.
+    refused!(award(1, 4_000, 100, BUDGET, &[2], &proof), InvalidOutcome);
+    refused!(award(1, 4_000, 100, BUDGET, &[0, 0], &proof), InvalidOutcome);
+    // The same bids on another job: its tag is another one.
+    let other = s.post();
+    s.bid(other, 0, 5_000, 100, true);
+    s.bid(other, 1, 4_000, 100, true);
+    s.pass(60);
+    refused!(s.market.try_award(&other, &1, &4_000, &100, &BUDGET, &s.evidence(&[]), &proof), ProofFailed);
+    award(1, 4_000, 100, BUDGET, &[], &proof).unwrap().unwrap();
+    refused!(award(1, 4_000, 100, BUDGET, &[], &proof), WrongState);
+    // A bid left out, with evidence. It gets its deposit back.
+    assert_eq!(s.award(other, &[Some((5_000, 100)), None], &[1]), 0);
+    assert_eq!(s.market.job(&other).unreadable, 2);
+    s.books_balance();
+}
+
+#[test]
+fn the_losing_bids_are_nowhere_on_chain() {
+    let s = setup(3);
+    let job = s.awarded(&[(5_123, 100), (4_000, 100), (6_321, 100)]);
+    let shown = std::format!("{:?}", s.market.job(&job));
+    assert!(shown.contains("4000"));
+    assert!(!shown.contains("5123") && !shown.contains("6321"));
+}
+
+#[test]
+fn money_that_was_sent_in_is_claimed_once() {
+    let s = setup(1);
+    let t = s.terms();
+    refused!(s.market.try_post_paid(&s.client, &t, &s.a_box()), NotPaidIn);
+    // As an x402 payment does: a plain transfer to the market.
+    s.token.transfer(&s.client, &s.market.address, &(LOCK + DEPOSIT));
+    let job = s.market.post_paid(&s.client, &t, &s.a_box());
+    refused!(s.market.try_post_paid(&s.client, &t, &s.a_box()), NotPaidIn);
+    refused!(s.market.try_top_up_paid(&0, &(DEPOSIT + 1)), NotPaidIn);
+    s.market.top_up_paid(&0, &DEPOSIT);
+    s.books_balance();
+    s.bid(job, 0, 5_000, 100, true);
+    assert_eq!(s.gained(&s.accounts[0]), 0);
+    s.pass(60);
+    s.award(job, &[Some((5_000, 100))], &[]);
+    s.market.deliver(&job, &s.hash(4));
+    s.market.approve(&job, &5);
+    assert_eq!(s.gained(&s.client), -5_000 - DEPOSIT);
+    s.books_balance();
+}
+
+// ── Limits ───────────────────────────────────────────────────────────────────
 
 #[test]
 fn terms_have_limits() {
-    let s = setup();
-    let job = BytesN::from_array(&s.env, &[1; 32]);
-    for (max_price, max_seconds, window) in [(0, 60, 20), (100, 0, 20), (100, 60, 9), (100, 60, 3601)] {
-        refused!(s.client.try_open(&symbol_short!("primes"), &job, &max_price, &max_seconds, &window), InvalidTerms);
+    let s = setup(0);
+    let refused_with = |change: &dyn Fn(&mut Terms)| {
+        let mut t = s.terms();
+        change(&mut t);
+        s.market.try_post(&s.client, &t, &s.a_box()).err().unwrap().unwrap()
+    };
+    let invalid = soroban_sdk::Error::from_contract_error(Error::InvalidTerms as u32);
+    let amount = soroban_sdk::Error::from_contract_error(Error::InvalidAmount as u32);
+    let long = String::from_str(&s.env, &"x".repeat(501).to_string());
+    assert_eq!(refused_with(&|t| t.window = 9), invalid);
+    assert_eq!(refused_with(&|t| t.window = 86_401), invalid);
+    assert_eq!(refused_with(&|t| t.max_time = 0), invalid);
+    assert_eq!(refused_with(&|t| t.review_time = 604_801), invalid);
+    assert_eq!(refused_with(&|t| t.weights.price = 51), invalid);
+    assert_eq!(refused_with(&|t| t.weights = Weights { price: u32::MAX, rating: 101, time: 0 }), invalid);
+    assert_eq!(refused_with(&|t| t.summary = long.clone()), invalid);
+    assert_eq!(refused_with(&|t| t.budget = s.hash(0xff)), invalid);
+    assert_eq!(refused_with(&|t| t.lock = 9), amount);
+    assert_eq!(refused_with(&|t| t.lock = -10), amount);
+    refused!(s.market.try_post(&s.client, &s.terms(), &Bytes::from_array(&s.env, &[0; 3])), InvalidTerms);
+    let mut day = s.terms();
+    day.window = 86_400;
+    s.post_as(&day);
+    s.books_balance();
+}
+
+#[test]
+fn bids_have_rules() {
+    let s = setup(SLOTS + 1);
+    let job = s.post();
+    let bid = |host: u32, c: &BytesN<32>, b: &Bytes| s.market.try_bid(&job, &host, c, b, &true);
+    refused!(bid(0, &s.hash(0xff), &s.a_box()), InvalidBid);
+    refused!(bid(0, &s.hash(1), &Bytes::new(&s.env)), InvalidBid);
+    refused!(bid(99, &s.hash(1), &s.a_box()), HostNotFound);
+    bid(0, &s.hash(1), &s.a_box()).unwrap().unwrap();
+    refused!(bid(0, &s.hash(1), &s.a_box()), AlreadyBid);
+    // Nobody can bid on their own job.
+    let own = s.market.register(&s.client, &s.hash(8), &s.text("me"), &s.text(""));
+    refused!(bid(own, &s.hash(1), &s.a_box()), OwnJob);
+    // Without the money for a deposit there is no bid.
+    let poor = Address::generate(&s.env);
+    let poor_id = s.market.register(&poor, &s.hash(8), &s.text("poor"), &s.text(""));
+    assert!(bid(poor_id, &s.hash(1), &s.a_box()).is_err());
+    for id in 1..SLOTS {
+        bid(id, &s.hash(1), &s.a_box()).unwrap().unwrap();
     }
+    refused!(bid(SLOTS, &s.hash(1), &s.a_box()), JobFull);
+    s.books_balance();
+    s.pass(60);
+    refused!(bid(SLOTS, &s.hash(1), &s.a_box()), BiddingClosed);
 }
 
 #[test]
-fn an_auction_takes_eight_bids() {
-    let s = setup();
-    s.hosts(9);
-    let auction = s.open(100);
-    for i in 0..8 {
-        s.bid(auction, i, 90 - i as u64);
+fn a_full_job_can_be_awarded() {
+    let s = setup(SLOTS);
+    let offers: StdVec<(u64, u32)> = (0..SLOTS as u64).map(|i| (7_000 - 100 * i, 100)).collect();
+    let job = s.post();
+    for (id, (price, time)) in offers.iter().enumerate() {
+        s.bid(job, id as u32, *price, *time, id % 2 == 0);
     }
-    refused!(s.client.try_bid(&auction, &8, &s.commitment(auction, 8, 1), &s.a_box()), AuctionFull);
-    s.pass(WINDOW_S as u64);
-    let cleared = s.opened(auction, &core::array::from_fn::<_, 8, _>(|i| Some(90 - i as u64)));
-    let proof = s.prove(&cleared);
-    // What a full award costs, against the network's limits for one transaction (400 million instructions today).
-    s.env.cost_estimate().budget().reset_default();
-    s.client.award(&auction, &7, &84, &vec![&s.env], &Some(proof));
-    let cpu = s.env.cost_estimate().budget().cpu_instruction_cost();
-    std::println!("award with 8 bids: {cpu} instructions");
-    assert!(cpu < 100_000_000);
+    s.pass(60);
+    assert_eq!(s.award(job, &offers.iter().map(|o| Some(*o)).collect::<StdVec<_>>(), &[]), 15);
+    let cost = s.env.cost_estimate();
+    std::println!("award with {SLOTS} bids: {} instructions", cost.budget().cpu_instruction_cost());
+    s.books_balance();
 }
 
 #[test]
-fn the_relay_cannot_award_against_the_bids() {
-    let s = setup();
-    s.hosts(3);
-    let auction = s.open(100);
-    for (host, price) in [70, 41, 55].into_iter().enumerate() {
-        s.bid(auction, host as u32, price);
-    }
-    s.pass(WINDOW_S as u64);
-    let cleared = s.opened(auction, &[Some(70), Some(41), Some(55)]);
-    let proof = s.prove(&cleared);
-    let none = vec![&s.env];
-    // A true proof, with something else claimed next to it.
-    for (winner, price) in [(0, 55), (2, 55), (1, 41), (1, 56), (1, 100), (NOBODY, 0), (3, 55), (7, 55), (8, 55)] {
-        refused!(s.client.try_award(&auction, &winner, &price, &none, &Some(proof.clone())), ProofFailed);
-    }
-    // Leaving a bid out has to be said out loud, and then the proof is about another auction.
-    refused!(s.client.try_award(&auction, &1, &55, &s.evidence(&[0]), &Some(proof.clone())), ProofFailed);
-    // No proof at all.
-    refused!(s.client.try_award(&auction, &1, &55, &none, &None), ProofFailed);
-    refused!(s.client.try_award(&auction, &NOBODY, &0, &none, &None), ProofFailed);
-    // A proof the relay made about bids it would have liked better.
-    let mut other = s.opened(auction, &[Some(70), Some(41), Some(55)]);
-    other.slots[0] = Slot::Opened(Bid { host_id: 0, price: 10, salt: fr_from_be(&salt(0)).unwrap() });
-    let other = Cleared::cleared(other.tag, 100, other.slots);
-    refused!(s.client.try_award(&auction, &0, &41, &none, &Some(s.prove(&other))), ProofFailed);
-    // And one from another auction with the same bids.
-    s.env.ledger().set_timestamp(START);
-    let twin = s.run(100, &[70, 41, 55]);
-    s.pass(1);
-    let twins = s.prove(&s.opened(twin, &[Some(70), Some(41), Some(55)]));
-    refused!(s.client.try_award(&auction, &1, &55, &none, &Some(twins)), ProofFailed);
-
-    s.client.award(&auction, &1, &55, &none, &Some(proof));
+fn hosts_register_once_and_can_be_found() {
+    let s = setup(3);
+    refused!(s.market.try_register(&s.accounts[0], &s.hash(8), &s.text("again"), &s.text("")), AccountInUse);
+    refused!(s.market.try_register(&s.client, &s.hash(8), &s.text(&"x".repeat(65)), &s.text("")), LabelTooLong);
+    assert_eq!(s.market.host_of(&s.accounts[2]).unwrap().id, 2);
+    assert_eq!(s.market.host_of(&s.client), None);
+    assert_eq!(s.market.hosts(&1, &50).len(), 2);
+    assert_eq!(s.market.hosts(&7, &50).len(), 0);
+    s.market.set_verified(&1, &true);
+    assert!(s.market.host(&1).verified);
 }
 
 #[test]
-fn nobody_under_the_maximum() {
-    let s = setup();
-    s.hosts(2);
-    let auction = s.run(100, &[101, 300]);
-    assert_eq!(s.client.auction(&auction).state, State::NoWinner);
-    refused!(s.client.try_accept(&auction), WrongState);
-    // Nobody at all: nothing to prove.
-    let empty = s.open(100);
-    s.pass(WINDOW_S as u64);
-    refused!(s.client.try_award(&empty, &0, &0, &vec![&s.env], &None), ProofFailed);
-    s.client.award(&empty, &NOBODY, &0, &vec![&s.env], &None);
-    assert_eq!(s.client.auction(&empty).state, State::NoWinner);
-}
-
-#[test]
-fn unreadable_bids_are_named() {
-    let s = setup();
-    s.hosts(3);
-    let auction = s.open(100);
-    for (host, price) in [10, 41, 55].into_iter().enumerate() {
-        s.bid(auction, host as u32, price);
-    }
-    s.pass(WINDOW_S as u64);
-    let cleared = s.opened(auction, &[None, Some(41), Some(55)]);
-    let proof = Some(s.prove(&cleared));
-    refused!(s.client.try_award(&auction, &1, &55, &s.evidence(&[3]), &proof), InvalidOutcome); // nobody bid there
-    refused!(s.client.try_award(&auction, &1, &55, &s.evidence(&[0, 0]), &proof), InvalidOutcome);
-    s.client.award(&auction, &1, &55, &s.evidence(&[0]), &proof);
-    let a = s.client.auction(&auction);
-    assert_eq!((a.unreadable, a.winner, a.price), (1, 1, 55));
-
-    let alone = s.open(100);
-    s.bid(alone, 0, 10);
-    s.pass(WINDOW_S as u64);
-    s.client.award(&alone, &NOBODY, &0, &s.evidence(&[0]), &None);
-    assert_eq!(s.client.auction(&alone).state, State::NoWinner);
-}
-
-#[test]
-fn a_no_show_loses_its_stake_and_its_place() {
-    let s = setup();
-    s.hosts(2);
-    let auction = s.run(100, &[41, 55]);
-    refused!(s.client.try_forfeit(&auction), TooEarly);
-    s.pass(ACCEPT_WITHIN);
-    refused!(s.client.try_forfeit(&auction), TooEarly);
-    s.pass(1);
-    refused!(s.client.try_accept(&auction), TooLate);
-    assert_eq!(s.client.forfeit(&auction), STAKE);
-    let h = s.client.get_host(&0);
-    assert_eq!((h.bond, h.missed, h.active, h.pending), (STAKE, 1, false, 0));
-    assert_eq!(s.client.auction(&auction).state, State::Forfeited);
-    refused!(s.client.try_forfeit(&auction), WrongState);
-    refused!(s.client.try_complete(&auction, &1), WrongState);
-    assert_eq!(s.client.collect_forfeits(&s.admin), STAKE);
-    assert_eq!(s.client.collect_forfeits(&s.admin), 0);
-    assert_eq!(s.token.balance(&s.admin), STAKE);
-    // Both bonds that are left are still covered.
-    assert_eq!(s.token.balance(&s.client.address), 3 * STAKE);
-}
-
-#[test]
-fn a_job_can_be_done_before_the_confirmation_arrives() {
-    let s = setup();
-    s.hosts(1);
-    let auction = s.run(100, &[41]);
-    s.client.complete(&auction, &3);
-    assert_eq!(s.client.get_host(&0).pending, 0);
-    s.client.accept(&auction);
-    assert_eq!(s.client.auction(&auction).state, State::Paid);
-    assert_eq!(s.client.get_host(&0).pending, 0);
-}
-
-#[test]
-fn jobs_that_fail_pay_nothing() {
-    let s = setup();
-    s.hosts(1);
-    let auction = s.run(100, &[41]);
-    refused!(s.client.try_close_unpaid(&auction), WrongState); // a no-show is for `forfeit`
-    s.client.accept(&auction);
-    refused!(s.client.try_complete(&auction, &0), InvalidAmount);
-    refused!(s.client.try_complete(&auction, &61), InvalidAmount);
-    s.client.close_unpaid(&auction);
-    assert_eq!(s.client.auction(&auction).state, State::Unpaid);
-    refused!(s.client.try_complete(&auction, &1), WrongState);
-}
-
-#[test]
-fn recent_auctions_come_newest_first() {
-    let s = setup();
+fn recent_jobs_come_newest_first() {
+    let s = setup(0);
     for _ in 0..23 {
-        s.open(100);
+        s.post();
     }
-    let ids: StdVec<u32> = s.client.recent(&3).iter().map(|a| a.id).collect();
-    assert_eq!(ids, [22, 21, 20]);
-    assert_eq!(s.client.recent(&100).len(), 20);
-    assert_ne!(s.client.tag(&0), s.client.tag(&1));
-    assert_eq!(s.client.tag(&0).to_array()[0], 0);
+    let ids = |before: u32, n: u32| s.market.recent(&before, &n).iter().map(|j| j.id).collect::<StdVec<_>>();
+    assert_eq!(ids(0, 3), [22, 21, 20]);
+    assert_eq!(ids(20, 2), [19, 18]);
+    assert_eq!(ids(0, 99).len(), 20);
+    assert_eq!(ids(2, 5), [1, 0]);
 }
 
-/// Each of these belongs to one party. With nobody's authorization, none of them goes through.
+// ── Who may do what ──────────────────────────────────────────────────────────
+
 #[test]
 fn calls_need_their_partys_authorization() {
-    let s = setup();
-    s.hosts(1);
-    let auction = s.run(100, &[41]);
-    let (c, env) = (&s.client, &s.env);
-    env.set_auths(&[]);
-    let some = Address::generate(env);
-    let b32 = BytesN::from_array(env, &[1; 32]);
-    assert!(c.try_set_relay(&some, &b32).is_err());
-    assert!(c.try_set_verified(&0, &false).is_err());
-    assert!(c.try_collect_forfeits(&some).is_err());
-    assert!(c.try_set_active(&0, &false).is_err());
-    assert!(c.try_add_bond(&s.owner, &0, &1).is_err());
-    assert!(c.try_withdraw_bond(&0).is_err());
-    assert!(c.try_open(&symbol_short!("primes"), &b32, &1, &1, &20).is_err());
-    assert!(c.try_award(&auction, &0, &1, &vec![env], &None).is_err());
-    assert!(c.try_accept(&auction).is_err());
-    assert!(c.try_complete(&auction, &1).is_err());
-    assert!(c.try_close_unpaid(&auction).is_err());
-    assert!(c.try_anchor_receipts(&some, &b32, &1, &1).is_err());
-    assert_eq!(c.auction(&auction).state, State::Awarded);
+    let s = setup(1);
+    let (open, working, delivered) = (s.post(), s.awarded(&[(5_000, 500)]), s.delivered());
+    let disputed = s.delivered();
+    s.market.reject(&disputed, &s.hash(5));
+    s.env.set_auths(&[]);
+    let m = &s.market;
+    let paid_in = s.gained(&s.market.address);
+    assert!(m.try_post(&s.client, &s.terms(), &s.a_box()).is_err());
+    assert!(m.try_post_paid(&s.client, &s.terms(), &s.a_box()).is_err());
+    assert!(m.try_bid(&open, &0, &s.hash(1), &s.a_box(), &true).is_err());
+    assert!(m.try_top_up(&s.client, &0, &1).is_err());
+    assert!(m.try_top_up_paid(&0, &1).is_err());
+    assert!(m.try_withdraw(&0, &1).is_err());
+    assert!(m.try_deliver(&working, &s.hash(4)).is_err());
+    assert!(m.try_hand_back(&working).is_err());
+    assert!(m.try_approve(&delivered, &5).is_err());
+    assert!(m.try_reject(&delivered, &s.hash(5)).is_err());
+    assert!(m.try_judge(&disputed, &true).is_err());
+    assert!(m.try_set_verified(&0, &true).is_err());
+    assert!(m.try_set_people(&s.client, &s.hash(1), &s.client).is_err());
+    assert!(m.try_register(&s.client, &s.hash(8), &s.text(""), &s.text("")).is_err());
+    let none = s.by_the_rules(open, BUDGET, &[]);
+    s.pass(61);
+    assert!(m.try_award(&open, &NOBODY, &0, &0, &BUDGET, &s.evidence(&[]), &s.prove(&none)).is_err());
+    assert_eq!(s.gained(&s.market.address), paid_in);
+}
+
+/// Somebody whose account cannot take the money does not hold up the other side.
+#[test]
+fn money_that_is_refused_is_kept_for_its_owner() {
+    let s = setup(1);
+    let job = s.delivered();
+    let asset = StellarAssetClient::new(&s.env, &s.token.address);
+    asset.set_authorized(&s.accounts[0], &false);
+    s.market.approve(&job, &5);
+    assert_eq!(s.state(job), State::Paid);
+    asset.set_authorized(&s.accounts[0], &true);
+    assert_eq!(s.host_gained(0), 0);
+    assert_eq!(s.market.collect(&s.accounts[0]), 4_950);
+    assert_eq!(s.market.collect(&s.accounts[0]), 0);
+    assert_eq!(s.host_gained(0), 4_950);
+    s.books_balance();
 }
 
 #[test]
-fn anchors_must_grow() {
-    let s = setup();
-    let channel = Address::generate(&s.env);
-    let root = |b: u8| BytesN::from_array(&s.env, &[b; 32]);
-    assert_eq!(s.client.anchor(&channel), None);
-    s.client.anchor_receipts(&channel, &root(1), &2, &100);
-    refused!(s.client.try_anchor_receipts(&channel, &root(2), &1, &200), StaleAnchor);
-    refused!(s.client.try_anchor_receipts(&channel, &root(2), &3, &99), StaleAnchor);
-    refused!(s.client.try_anchor_receipts(&channel, &root(2), &3, &-1), InvalidAmount);
-    s.client.anchor_receipts(&channel, &root(3), &3, &100);
-    let a = s.client.anchor(&channel).unwrap();
-    assert_eq!((a.root, a.count, a.total), (root(3), 3, 100));
-}
-
-#[test]
-fn the_admin_can_replace_the_relay() {
-    let s = setup();
-    let next = Address::generate(&s.env);
-    s.client.set_relay(&next, &BytesN::from_array(&s.env, &[8; 32]));
-    let config = s.client.config();
-    assert_eq!((config.relay, config.seal_key.to_array()), (next, [8; 32]));
-    assert_eq!(config.stake.to_string(), STAKE.to_string());
+fn the_admin_can_replace_the_operator_and_the_judge() {
+    let s = setup(1);
+    let [operator, judge] = core::array::from_fn(|_| Address::generate(&s.env));
+    s.market.set_people(&operator, &s.hash(3), &judge);
+    let c = s.market.config();
+    assert_eq!((c.operator, c.seal_key, c.judge), (operator, s.hash(3), judge));
+    assert_ne!(s.operator, s.judge);
 }

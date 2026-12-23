@@ -1,369 +1,88 @@
 //! # The compute market
 //!
-//! Every job is put up for auction. Hosts send sealed prices, the lowest wins,
-//! and it is paid what the runner-up asked.
+//! A client, a person or an agent, puts up a job with money in escrow. Hosts,
+//! again people or agents, send sealed bids. The best one gets the job, and is
+//! paid when the client approves the result.
 //!
-//! 1. `open`: the relay puts a job up, for a renter it does not name. The chain
-//!    learns what kind of work it is, the most the renter pays per second and
-//!    for how many seconds, and when bidding ends.
-//! 2. `bid`: hosts send a commitment to their price, and the price itself in a
-//!    box that nobody can open before bidding ends and only the relay can open
-//!    after that (packages/core/src/seal.ts).
-//! 3. `award`: the relay names the winner and the price, with a zero-knowledge
-//!    proof that both follow from the commitments. The contract checks it, so
-//!    the relay cannot favour a host, and the other prices are never shown.
-//! 4. `accept`: the winner confirms. If it has not done so in time, anyone may
-//!    call `forfeit`, which takes part of its bond and suspends it.
-//! 5. `complete`: the relay pays the host for the seconds that ran, at the
-//!    price the auction set. Payment and record are one step.
+//! 1. `post`: the client locks a sum and says what the work is, how long
+//!    bidding stays open and what matters to it. Its budget is sealed.
+//! 2. `bid`: a host locks a tenth of that sum as its deposit, and sends a
+//!    commitment to its price and the time it needs, with both in a box that
+//!    nobody can open before bidding ends and only the operator can open after
+//!    that (packages/core/src/seal.ts).
+//! 3. `award`: the operator names the winner, with a zero-knowledge proof that
+//!    it has the best score by the client's weights: price against the budget,
+//!    rating, and time. The contract checks the proof, so the operator cannot
+//!    favour a host, and the losing bids are never shown.
+//! 4. `deliver`: the winner hands in its result before the time it promised is
+//!    up. If it does not, anyone may call `expire`: it loses its deposit, half
+//!    to the client and half to nobody, and the job goes to the next best bid.
+//! 5. `approve`: the client is content, the host is paid and rated. A client
+//!    that says nothing in time has approved (`settle`). One that is not
+//!    content puts up a deposit of its own and calls `reject`, and the judge
+//!    decides.
 //!
-//! The relay also anchors a Merkle root of its signed receipts for each payment
-//! channel, so a renter's auditor can check them against the chain.
+//! No step can hold the money for ever: wherever somebody has to act, there is
+//! a time after which anyone may move the job on.
 //!
-//! `verified` is set by the admin. In this hackathon build it stands in for a
-//! real hardware attestation check, which is mocked (see the README).
+//! The market also takes money that was simply sent to it, which is how x402
+//! payments arrive. The operator then says what it was for (`post_paid`,
+//! `top_up_paid`), and can never claim more than came in.
 #![no_std]
 
 use soroban_sdk::{
-    address_payload::AddressPayload, assert_with_error, contract, contracterror, contractevent, contractimpl, contracttype,
-    crypto::bn254::Fr, panic_with_error, symbol_short, token::TokenClient, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Symbol, Vec,
+    assert_with_error, contract, contractimpl, crypto::bn254::Fr, panic_with_error, symbol_short, token::TokenClient, xdr::ToXdr,
+    Address, Bytes, BytesN, Env, String, Vec,
 };
 
+mod events;
+mod types;
 mod verifier;
 mod vk;
+
+pub use events::*;
+pub use types::*;
 
 /// Ledgers in roughly 30 days at 5 seconds a ledger.
 const TTL_EXTEND_TO: u32 = 518_400;
 /// Extend storage once less than roughly 15 days remain.
 const TTL_THRESHOLD: u32 = 259_200;
-/// Sealed boxes are only needed until the auction is awarded. They are kept for about a day.
-const BOX_TTL: u32 = 17_280;
+const DAY: u64 = 86_400;
 
-/// Upper bound on listed (verified) hosts, to keep `list_active` cheap.
-pub const MAX_HOSTS: u32 = 200;
-/// Bids one auction takes. The proof is made for this many.
-pub const SLOTS: u32 = 8;
-/// "No host" and, in `award`, "no winner".
+/// Bids one job takes. The proof is made for this many.
+pub const SLOTS: u32 = 16;
+/// "No host", and in `award` "no winner".
 pub const NOBODY: u32 = u32::MAX;
 /// Bytes in a sealed box (see packages/core/src/seal.ts).
-pub const BOX_BYTES: u32 = 247;
-/// Seconds bidding may stay open.
-pub const WINDOW: core::ops::RangeInclusive<u32> = 10..=3600;
-/// Seconds between the end of bidding and the moment the boxes can be opened,
+pub const BOX_BYTES: u32 = 251;
+pub const MAX_SUMMARY: u32 = 500;
+pub const MAX_LABEL: u32 = 64;
+
+/// Seconds bidding may stay open: up to a day, and short enough at the other end for agents in a hurry.
+pub const WINDOW: core::ops::RangeInclusive<u32> = 10..=86_400;
+/// Seconds a host may be given for the work, and a client to look at it: up to a week.
+pub const WORK: core::ops::RangeInclusive<u32> = 10..=604_800;
+/// Seconds between the end of bidding and the moment the seals can be opened,
 /// so that a bid which is still on its way into a ledger is not open already.
 pub const OPENING_DELAY: u64 = 6;
-/// Seconds the winner has to accept.
-pub const ACCEPT_WITHIN: u64 = 120;
-/// A host's bond stays put for this long after bidding ends on an auction it bid in.
-const BOND_HELD: u64 = 900;
+/// Seconds the operator has to award a job. After that anyone may call it off.
+pub const AWARD_WITHIN: u64 = 3_600;
+/// Seconds the judge has. After that client and host share.
+pub const JUDGE_WITHIN: u64 = 3 * DAY;
+/// A host may give a job back within a tenth of its time, and at least this many seconds.
+pub const HAND_BACK_WITHIN: u64 = 60;
 
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum Error {
-    HostNotFound = 1,
-    TooManyHosts = 2,
-    TooManyRegistrations = 3,
-    HostKeyInUse = 4,
-    LabelTooLong = 5,
-    InvalidAmount = 6,
-    BondInUse = 7,
-    HostNotListed = 8,
-    BondTooSmall = 9,
-
-    AuctionNotFound = 20,
-    InvalidTerms = 21,
-    BiddingClosed = 22,
-    BiddingOpen = 23,
-    AuctionFull = 24,
-    AlreadyBid = 25,
-    InvalidBid = 26,
-    WrongState = 27,
-    InvalidOutcome = 28,
-    ProofFailed = 29,
-    TooEarly = 30,
-    TooLate = 31,
-
-    StaleAnchor = 40,
-}
-
-/// What the market is set up with.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Config {
-    /// Verifies hosts, can replace the relay, and holds what no-shows forfeit.
-    pub admin: Address,
-    /// Opens auctions, awards them, pays hosts and anchors receipts.
-    pub relay: Address,
-    /// Hosts are paid, and post their bonds, in this token.
-    pub token: Address,
-    /// The relay's key (ristretto255) that hosts seal their prices for.
-    pub seal_key: BytesN<32>,
-    /// What a no-show costs a host. Its bond must be at least this much to bid.
-    pub stake: i128,
-    /// The public random beacon (drand) whose rounds open the boxes: the time of its first round, and seconds between rounds.
-    pub beacon_genesis: u64,
-    pub beacon_period: u64,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Host {
-    pub id: u32,
-    /// The account that listed the host and receives its earnings.
-    pub owner: Address,
-    /// The host's own ed25519 key. It signs job results, and its account sends the host's bids.
-    pub host_key: BytesN<32>,
-    /// Free-text hardware label, for example "RTX 4090 24GB".
-    pub hardware: String,
-    pub active: bool,
-    /// Set by the admin. Stands in for hardware attestation (mocked in this build).
-    pub verified: bool,
-    pub bond: i128,
-    /// The bond cannot be taken out before this time.
-    pub bond_held_until: u64,
-    /// Auctions won that wait for the host to accept.
-    pub pending: u32,
-    pub won: u32,
-    /// Auctions won but not accepted in time.
-    pub missed: u32,
-    pub jobs: u32,
-    pub seconds: u64,
-    pub earned: i128,
-}
-
-/// What a host key signs (as XDR) to show that whoever registers it holds it.
-///
-/// It names the owner, this contract and the network, so a signature copied
-/// from one registration cannot be used by another account, in another market
-/// or on another network. The domain keeps it apart from everything else the
-/// key signs. `prepare_host_proof` returns the bytes to sign.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostKeyProof {
-    pub domain: Symbol,
-    pub host_key: BytesN<32>,
-    pub market: Address,
-    pub network: BytesN<32>,
-    pub owner: Address,
-}
-
-#[contracttype]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum State {
-    /// Taking bids, or waiting for the relay to award it.
-    Open = 0,
-    /// There is a winner, which has yet to accept.
-    Awarded = 1,
-    Accepted = 2,
-    /// The host was paid.
-    Paid = 3,
-    /// The job ended without anything to pay: it failed, or the renter went away.
-    Unpaid = 4,
-    /// Nobody bid, or every bid was above the renter's maximum.
-    NoWinner = 5,
-    /// The winner did not accept in time.
-    Forfeited = 6,
-}
-
-/// One auction. Its size does not change as bids come in, so bids that arrive
-/// together do not outgrow the resources each was sent with.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Auction {
-    pub id: u32,
-    pub state: State,
-    /// The kind of work, which hosts need to know to price it.
-    pub kind: Symbol,
-    /// Salted hash of the job. The winner checks that it was given the job it bid on.
-    pub job: BytesN<32>,
-    /// The most the renter pays per second, in the token's smallest unit.
-    pub max_price: u64,
-    pub max_seconds: u32,
-    pub opened_at: u64,
-    /// Bids are taken before this time.
-    pub closes_at: u64,
-    /// The beacon round that opens the boxes.
-    pub round: u64,
-    /// Bids so far.
-    pub bids: u32,
-    /// The bidders in the order they came, `SLOTS` long, with `NOBODY` in the empty places.
-    pub hosts: Vec<u32>,
-    /// Their commitments, in the same places. Zero where empty.
-    pub commitments: Vec<BytesN<32>>,
-    /// Bids the relay could not open, one bit for each place.
-    pub unreadable: u32,
-    /// The winner's host id, or `NOBODY`.
-    pub winner: u32,
-    /// What the winner is paid per second.
-    pub price: u64,
-    pub accept_by: u64,
-    /// Seconds paid for.
-    pub seconds: u32,
-}
-
-/// What makes an auction's tag, which its commitments are bound to.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuctionTag {
-    pub auction: u32,
-    pub domain: Symbol,
-    pub market: Address,
-    pub network: BytesN<32>,
-}
-
-/// The relay's evidence that a bid cannot be opened: the secret it shares with
-/// that box, and a proof that this is the right one (packages/core/src/seal.ts).
-/// With the beacon's public signature for the round, anyone can then try the
-/// box themselves. Nothing on chain can do that, so it is published, not checked.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Unreadable {
-    pub slot: u32,
-    pub shared: BytesN<32>,
-    pub proof: BytesN<64>,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Anchor {
-    /// Merkle root over the relay-signed receipts for one channel.
-    pub root: BytesN<32>,
-    /// Number of receipts under the root.
-    pub count: u32,
-    /// Cumulative amount the receipts add up to.
-    pub total: i128,
-    pub ledger: u32,
-}
-
-#[contracttype]
-enum DataKey {
-    Config,
-    HostCount,
-    AuctionCount,
-    /// Ids of verified hosts, at most MAX_HOSTS. `list_active` reads only these.
-    Listed,
-    /// What no-shows have forfeited.
-    Forfeits,
-    Host(u32),
-    /// The id of the host registered with this key.
-    HostKey(BytesN<32>),
-    Auction(u32),
-    /// A host's sealed box in an auction.
-    Box(u32, u32),
-    Anchor(Address),
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostRegistered {
-    #[topic]
-    pub host_id: u32,
-    pub owner: Address,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostVerified {
-    #[topic]
-    pub host_id: u32,
-    pub verified: bool,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuctionOpened {
-    #[topic]
-    pub auction: u32,
-    pub kind: Symbol,
-    pub max_price: u64,
-    pub max_seconds: u32,
-    pub closes_at: u64,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BidSealed {
-    #[topic]
-    pub auction: u32,
-    pub host_id: u32,
-    pub slot: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AuctionAwarded {
-    #[topic]
-    pub auction: u32,
-    pub winner: u32,
-    pub price: u64,
-    pub bids: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NoWinner {
-    #[topic]
-    pub auction: u32,
-    pub bids: u32,
-}
-
-/// A bid the relay left out because it could not be opened, with its evidence.
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BidUnreadable {
-    #[topic]
-    pub auction: u32,
-    pub host_id: u32,
-    pub shared: BytesN<32>,
-    pub proof: BytesN<64>,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Accepted {
-    #[topic]
-    pub auction: u32,
-    pub host_id: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Forfeited {
-    #[topic]
-    pub auction: u32,
-    pub host_id: u32,
-    pub amount: i128,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JobPaid {
-    #[topic]
-    pub auction: u32,
-    pub host_id: u32,
-    pub seconds: u32,
-    pub paid: i128,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JobUnpaid {
-    #[topic]
-    pub auction: u32,
-    pub host_id: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReceiptsAnchored {
-    #[topic]
-    pub channel: Address,
-    pub root: BytesN<32>,
-    pub count: u32,
-    pub total: i128,
-}
+/// A bidder locks this part of what the client locked.
+pub const DEPOSIT_PART: i128 = 10;
+/// A new host's rating, and how many full jobs that counts for.
+pub const FIRST_RATING: i128 = 500;
+pub const FIRST_WEIGHT: i128 = 2;
+/// The rating of five stars.
+pub const STAR: i128 = 200;
+/// Letting a job down counts as this many jobs with no stars at all.
+pub const MISS_WEIGHT: i128 = 2;
+pub const STRIKES: u32 = 3;
+pub const SUSPENDED_FOR: u64 = 30 * DAY;
 
 #[contract]
 pub struct Market;
@@ -371,7 +90,7 @@ pub struct Market;
 #[contractimpl]
 impl Market {
     pub fn __constructor(env: &Env, config: Config) {
-        assert_with_error!(env, config.stake > 0 && config.beacon_period > 0, Error::InvalidTerms);
+        assert_with_error!(env, config.fee_bps <= 1_000 && config.rating_unit > 0 && config.beacon_period > 0, Error::InvalidConfig);
         env.storage().instance().set(&DataKey::Config, &config);
     }
 
@@ -379,464 +98,671 @@ impl Market {
         env.storage().instance().get(&DataKey::Config).unwrap()
     }
 
-    /// Replace the relay and its seal key. Auth: admin.
+    /// Replace the operator, its seal key and the judge. Auth: admin.
     ///
-    /// Boxes sealed for the old key can no longer be opened by the new relay,
-    /// so do this when no auction is open.
-    pub fn set_relay(env: &Env, relay: Address, seal_key: BytesN<32>) {
+    /// A new operator cannot open what was sealed for the old one, so do this
+    /// when no job is taking bids. A job it cannot award can be called off.
+    pub fn set_people(env: &Env, operator: Address, seal_key: BytesN<32>, judge: Address) {
         let mut config = Self::config(env);
         config.admin.require_auth();
-        config.relay = relay;
+        config.operator = operator;
         config.seal_key = seal_key;
+        config.judge = judge;
         env.storage().instance().set(&DataKey::Config, &config);
-        Self::bump_instance(env);
     }
 
     // ── Hosts ────────────────────────────────────────────────────────────────
 
-    /// Register a host and put up its bond. Returns its id. Auth: owner, and
-    /// `proof`: a signature by the host key over `prepare_host_proof(owner, host_key)`.
-    ///
-    /// Host keys are public, so without the proof anyone could list a host
-    /// under someone else's key. Each key can be registered once. The host
-    /// cannot bid until the admin has verified it, so there is no cap here for
-    /// spam to use up.
-    pub fn register_host(env: &Env, owner: Address, host_key: BytesN<32>, hardware: String, bond: i128, proof: BytesN<64>) -> u32 {
-        owner.require_auth();
-        assert_with_error!(env, hardware.len() <= 64, Error::LabelTooLong);
-        assert_with_error!(env, bond >= 0, Error::InvalidAmount);
-        let by_key = DataKey::HostKey(host_key.clone());
-        assert_with_error!(env, !env.storage().persistent().has(&by_key), Error::HostKeyInUse);
-        env.crypto().ed25519_verify(&host_key, &Self::prepare_host_proof(env, owner.clone(), host_key.clone()), &proof);
+    /// Join as a host. Returns its id. Auth: `account`, which can have one host.
+    pub fn register(env: &Env, account: Address, box_key: BytesN<32>, name: String, hardware: String) -> u32 {
+        account.require_auth();
+        assert_with_error!(env, name.len() <= MAX_LABEL && hardware.len() <= MAX_LABEL, Error::LabelTooLong);
+        let of = DataKey::HostOf(account.clone());
+        assert_with_error!(env, !env.storage().persistent().has(&of), Error::AccountInUse);
         let id = Self::host_count(env);
-        assert_with_error!(env, id < NOBODY, Error::TooManyRegistrations);
-        Self::pay(env, &owner, &env.current_contract_address(), bond);
-
-        let host = Host {
-            id,
-            owner: owner.clone(),
-            host_key,
-            hardware,
-            active: true,
-            verified: false,
-            bond,
-            bond_held_until: 0,
-            pending: 0,
-            won: 0,
-            missed: 0,
-            jobs: 0,
-            seconds: 0,
-            earned: 0,
-        };
-        Self::save_host(env, &host);
-        env.storage().persistent().set(&by_key, &id);
-        env.storage().persistent().extend_ttl(&by_key, TTL_THRESHOLD, TTL_EXTEND_TO);
         env.storage().instance().set(&DataKey::HostCount, &(id + 1));
-        Self::bump_instance(env);
-        HostRegistered { host_id: id, owner }.publish(env);
+        env.storage().persistent().set(&of, &id);
+        env.storage().persistent().extend_ttl(&of, TTL_THRESHOLD, TTL_EXTEND_TO);
+        save_host(
+            env,
+            &Host {
+                id,
+                account: account.clone(),
+                box_key,
+                name,
+                hardware,
+                verified: false,
+                balance: 0,
+                locked: 0,
+                rating: FIRST_RATING as u32,
+                points: 0,
+                weight: 0,
+                strikes: 0,
+                suspended_until: 0,
+                won: 0,
+                done: 0,
+                missed: 0,
+                handed_back: 0,
+                earned: 0,
+            },
+        );
+        HostRegistered { host_id: id, account }.publish(env);
         id
     }
 
-    /// The bytes `host_key` signs so that `owner` can register it here: the
-    /// XDR of a [`HostKeyProof`].
-    pub fn prepare_host_proof(env: &Env, owner: Address, host_key: BytesN<32>) -> Bytes {
-        HostKeyProof {
-            domain: symbol_short!("hostproof"),
-            host_key,
-            market: env.current_contract_address(),
-            network: env.ledger().network_id(),
-            owner,
-        }
-        .to_xdr(env)
-    }
-
-    /// Take part in auctions or not. Auth: host owner. This is also how a host
-    /// that was suspended for not showing up comes back.
-    pub fn set_active(env: &Env, host_id: u32, active: bool) {
-        let mut host = Self::get_host(env, host_id);
-        host.owner.require_auth();
-        host.active = active;
-        Self::save_host(env, &host);
-    }
-
-    /// Add to a host's bond. Auth: `from`, which can be anyone.
-    pub fn add_bond(env: &Env, from: Address, host_id: u32, amount: i128) {
-        from.require_auth();
-        assert_with_error!(env, amount > 0, Error::InvalidAmount);
-        let mut host = Self::get_host(env, host_id);
-        Self::pay(env, &from, &env.current_contract_address(), amount);
-        host.bond += amount;
-        Self::save_host(env, &host);
-    }
-
-    /// Take a host's bond out, back to its owner. Auth: host owner.
-    ///
-    /// Not while it can still be forfeited: the host has to have accepted what
-    /// it won, and some time has to pass after an auction it bid in.
-    pub fn withdraw_bond(env: &Env, host_id: u32) -> i128 {
-        let mut host = Self::get_host(env, host_id);
-        host.owner.require_auth();
-        assert_with_error!(env, host.pending == 0 && env.ledger().timestamp() >= host.bond_held_until, Error::BondInUse);
-        let amount = host.bond;
-        host.bond = 0;
-        host.active = false;
-        Self::save_host(env, &host);
-        Self::pay(env, &env.current_contract_address(), &host.owner, amount);
-        amount
-    }
-
-    /// Mark a host as verified or not. Auth: admin.
-    ///
-    /// Only verified hosts can bid. In production this would follow a hardware
-    /// attestation check. In this build the check is mocked.
+    /// Mark a host's hardware as checked, or not. Auth: admin.
     pub fn set_verified(env: &Env, host_id: u32, verified: bool) {
         Self::config(env).admin.require_auth();
-        let mut host = Self::get_host(env, host_id);
-        let mut listed = Self::listed(env);
-        match listed.first_index_of(host_id) {
-            None if verified => {
-                assert_with_error!(env, listed.len() < MAX_HOSTS, Error::TooManyHosts);
-                listed.push_back(host_id);
-            }
-            Some(i) if !verified => {
-                listed.remove(i);
-            }
-            _ => {}
-        }
-        env.storage().instance().set(&DataKey::Listed, &listed);
+        let mut host = Self::host(env, host_id);
         host.verified = verified;
-        Self::save_host(env, &host);
-        Self::bump_instance(env);
-        HostVerified { host_id, verified }.publish(env);
+        save_host(env, &host);
     }
 
-    /// Number of hosts ever registered (listed or not). Ids run from 0 to this.
+    /// Add to the money a host can bid with. Auth: `from`, which can be anyone.
+    pub fn top_up(env: &Env, from: Address, host_id: u32, amount: i128) {
+        from.require_auth();
+        assert_with_error!(env, amount > 0, Error::InvalidAmount);
+        take_in(env, &from, amount);
+        Self::add_balance(env, host_id, amount);
+    }
+
+    /// The same with money that was already sent here. Auth: operator.
+    pub fn top_up_paid(env: &Env, host_id: u32, amount: i128) {
+        Self::config(env).operator.require_auth();
+        assert_with_error!(env, amount > 0, Error::InvalidAmount);
+        claim_paid_in(env, amount);
+        Self::add_balance(env, host_id, amount);
+    }
+
+    fn add_balance(env: &Env, host_id: u32, amount: i128) {
+        let mut host = Self::host(env, host_id);
+        host.balance += amount;
+        save_host(env, &host);
+    }
+
+    /// Take out money that is not locked. Auth: the host's account, where it goes.
+    pub fn withdraw(env: &Env, host_id: u32, amount: i128) {
+        let mut host = Self::host(env, host_id);
+        host.account.require_auth();
+        assert_with_error!(env, amount > 0 && amount <= host.balance, Error::InvalidAmount);
+        host.balance -= amount;
+        save_host(env, &host);
+        pay_out(env, &host.account, amount);
+    }
+
     pub fn host_count(env: &Env) -> u32 {
         env.storage().instance().get(&DataKey::HostCount).unwrap_or(0)
     }
 
-    pub fn get_host(env: &Env, host_id: u32) -> Host {
+    pub fn host(env: &Env, host_id: u32) -> Host {
         env.storage().persistent().get(&DataKey::Host(host_id)).unwrap_or_else(|| panic_with_error!(env, Error::HostNotFound))
     }
 
-    /// The host registered with this key, if any.
-    pub fn host_by_key(env: &Env, host_key: BytesN<32>) -> Option<Host> {
-        let id: Option<u32> = env.storage().persistent().get(&DataKey::HostKey(host_key));
-        id.map(|id| Self::get_host(env, id))
+    pub fn host_of(env: &Env, account: Address) -> Option<Host> {
+        env.storage().persistent().get(&DataKey::HostOf(account)).map(|id| Self::host(env, id))
     }
 
-    /// Ids of the verified hosts, in the order they were verified.
-    pub fn listed(env: &Env) -> Vec<u32> {
-        env.storage().instance().get(&DataKey::Listed).unwrap_or(Vec::new(env))
-    }
-
-    /// All verified hosts that currently take part.
-    pub fn list_active(env: &Env) -> Vec<Host> {
+    /// Up to 50 hosts, from `from` on.
+    pub fn hosts(env: &Env, from: u32, n: u32) -> Vec<Host> {
         let mut out = Vec::new(env);
-        for id in Self::listed(env).iter() {
-            if let Some(h) = env.storage().persistent().get::<_, Host>(&DataKey::Host(id)) {
-                if h.active {
-                    out.push_back(h);
-                }
-            }
+        for id in from..Self::host_count(env).min(from.saturating_add(n.min(50))) {
+            out.push_back(Self::host(env, id));
         }
         out
     }
 
-    // ── Auctions ─────────────────────────────────────────────────────────────
+    // ── Asking and bidding ───────────────────────────────────────────────────
 
-    /// Put a job up for auction, with bidding open for `window` seconds. Returns its id. Auth: relay.
-    ///
-    /// Takes nothing about the renter on purpose.
-    pub fn open(env: &Env, kind: Symbol, job: BytesN<32>, max_price: u64, max_seconds: u32, window: u32) -> u32 {
-        let config = Self::config(env);
-        config.relay.require_auth();
-        assert_with_error!(env, max_price > 0 && max_seconds > 0 && WINDOW.contains(&window), Error::InvalidTerms);
-        let id = Self::auction_count(env);
-        let opened_at = env.ledger().timestamp();
-        let closes_at = opened_at + window as u64;
+    /// Put up a job, and its money. Returns its id. Auth: client.
+    pub fn post(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes) -> u32 {
+        client.require_auth();
+        take_in(env, &client, terms.lock);
+        Self::open(env, client, terms, sealed_budget)
+    }
+
+    /// The same with money that was already sent here for it. Auth: operator.
+    pub fn post_paid(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes) -> u32 {
+        Self::config(env).operator.require_auth();
+        claim_paid_in(env, terms.lock);
+        Self::open(env, client, terms, sealed_budget)
+    }
+
+    fn open(env: &Env, client: Address, terms: Terms, sealed_budget: Bytes) -> u32 {
+        let w = &terms.weights;
+        let weights_add_up = w.price <= 100 && w.rating <= 100 && w.time <= 100 && w.price + w.rating + w.time == 100;
+        let times_fit = WINDOW.contains(&terms.window) && WORK.contains(&terms.max_time) && WORK.contains(&terms.review_time);
+        assert_with_error!(env, weights_add_up && times_fit && terms.summary.len() <= MAX_SUMMARY, Error::InvalidTerms);
+        assert_with_error!(env, terms.lock >= DEPOSIT_PART && terms.lock <= u64::MAX as i128, Error::InvalidAmount);
+        assert_with_error!(env, sealed_budget.len() == BOX_BYTES && fits_proof(&terms.budget), Error::InvalidTerms);
+
+        let id = Self::job_count(env);
+        env.storage().instance().set(&DataKey::JobCount, &(id + 1));
+        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        let now = env.ledger().timestamp();
+        let closes_at = now + terms.window as u64;
         let mut hosts = Vec::new(env);
+        let mut ratings = Vec::new(env);
         let mut commitments = Vec::new(env);
         for _ in 0..SLOTS {
             hosts.push_back(NOBODY);
+            ratings.push_back(0);
             commitments.push_back(BytesN::from_array(env, &[0; 32]));
         }
-        let auction = Auction {
+        JobPosted { job: id, kind: terms.kind.clone(), lock: terms.lock, closes_at }.publish(env);
+        let job = Job {
             id,
             state: State::Open,
-            kind: kind.clone(),
-            job,
-            max_price,
-            max_seconds,
-            opened_at,
+            client,
+            opened_at: now,
             closes_at,
-            round: round_at(&config, closes_at + OPENING_DELAY),
+            round: round_at(&Self::config(env), closes_at + OPENING_DELAY),
+            deposit: terms.lock / DEPOSIT_PART,
+            escrow: terms.lock,
+            terms,
+            budget: 0,
             bids: 0,
             hosts,
+            ratings,
             commitments,
+            standby: 0,
             unreadable: 0,
+            tried: 0,
             winner: NOBODY,
             price: 0,
-            accept_by: 0,
-            seconds: 0,
+            time: 0,
+            started_at: 0,
+            due_at: 0,
+            result: None,
+            reason: None,
         };
-        Self::save_auction(env, &auction);
-        env.storage().instance().set(&DataKey::AuctionCount, &(id + 1));
-        Self::bump_instance(env);
-        AuctionOpened { auction: id, kind, max_price, max_seconds, closes_at }.publish(env);
+        save_job(env, &job);
+        keep_sealed(env, &job, NOBODY, &sealed_budget);
         id
     }
 
-    /// Send a sealed price. Auth: the account of the host's key.
+    /// Send a sealed bid. Auth: the host's account.
     ///
-    /// `commitment` is `Poseidon(tag, host id, price, salt)` and `sealed` holds
-    /// the price and what the salt is made from. A bid cannot be changed or taken back.
-    pub fn bid(env: &Env, auction: u32, host_id: u32, commitment: BytesN<32>, sealed: Bytes) {
-        let mut a = Self::auction(env, auction);
-        let mut host = Self::get_host(env, host_id);
-        host_account(env, &host).require_auth();
-        assert_with_error!(env, a.state == State::Open && env.ledger().timestamp() < a.closes_at, Error::BiddingClosed);
-        assert_with_error!(env, host.active && host.verified, Error::HostNotListed);
-        assert_with_error!(env, host.bond >= Self::config(env).stake, Error::BondTooSmall);
-        assert_with_error!(env, a.bids < SLOTS, Error::AuctionFull);
-        assert_with_error!(env, !a.hosts.contains(host_id), Error::AlreadyBid);
-        // A number the proof can take: a larger one would come back as another number.
-        assert_with_error!(env, sealed.len() == BOX_BYTES && Fr::from_bytes(commitment.clone()).to_bytes() == commitment, Error::InvalidBid);
-        let slot = a.bids;
-        a.hosts.set(slot, host_id);
-        a.commitments.set(slot, commitment);
-        a.bids += 1;
-        Self::save_auction(env, &a);
-        host.bond_held_until = host.bond_held_until.max(a.closes_at + BOND_HELD);
-        Self::save_host(env, &host);
-        let key = DataKey::Box(auction, host_id);
-        env.storage().temporary().set(&key, &sealed);
-        env.storage().temporary().extend_ttl(&key, BOX_TTL, BOX_TTL);
-        BidSealed { auction, host_id, slot }.publish(env);
+    /// The deposit comes out of the host's balance, and what is missing there
+    /// out of its account. With `standby` it stays locked until there is a
+    /// result, and the job can still go to this host if the winner lets it down.
+    pub fn bid(env: &Env, job: u32, host_id: u32, commitment: BytesN<32>, sealed: Bytes, standby: bool) {
+        let mut j = Self::job(env, job);
+        let mut host = Self::host(env, host_id);
+        host.account.require_auth();
+        let now = env.ledger().timestamp();
+        assert_with_error!(env, j.state == State::Open && now < j.closes_at, Error::BiddingClosed);
+        assert_with_error!(env, now >= host.suspended_until, Error::Suspended);
+        assert_with_error!(env, host.account != j.client, Error::OwnJob);
+        assert_with_error!(env, j.bids < SLOTS, Error::JobFull);
+        assert_with_error!(env, !j.hosts.contains(host_id), Error::AlreadyBid);
+        assert_with_error!(env, sealed.len() == BOX_BYTES && fits_proof(&commitment), Error::InvalidBid);
+
+        let missing = j.deposit - host.balance;
+        if missing > 0 {
+            take_in(env, &host.account, missing);
+            host.balance += missing;
+        }
+        host.balance -= j.deposit;
+        host.locked += j.deposit;
+        save_host(env, &host);
+
+        let slot = j.bids;
+        j.hosts.set(slot, host_id);
+        j.ratings.set(slot, host.rating);
+        j.commitments.set(slot, commitment);
+        if standby && j.terms.fallback {
+            j.standby |= 1 << slot;
+        }
+        j.bids += 1;
+        save_job(env, &j);
+        keep_sealed(env, &j, host_id, &sealed);
+        BidSealed { job, host_id, slot }.publish(env);
     }
 
-    /// Say how an auction ended, and prove it. Auth: relay.
-    ///
-    /// `winner` is the place of the winning bid (its index in `hosts`) and
-    /// `price` what it is paid per second; or `NOBODY` and 0 if every bid was
-    /// above the renter's maximum. `unreadable` lists the bids that could not be
-    /// opened. If that leaves none, there is nothing to prove and `proof` is None.
-    pub fn award(env: &Env, auction: u32, winner: u32, price: u64, unreadable: Vec<Unreadable>, proof: Option<BytesN<256>>) {
-        Self::config(env).relay.require_auth();
-        let mut a = Self::auction(env, auction);
-        let now = env.ledger().timestamp();
-        assert_with_error!(env, a.state == State::Open, Error::WrongState);
-        assert_with_error!(env, now >= a.closes_at, Error::BiddingOpen);
+    // ── Picking the winner ───────────────────────────────────────────────────
 
+    /// Award a job after bidding ended, or again after the winner let it down. Auth: operator.
+    ///
+    /// `winner` is a place among the bids, or `NOBODY` if none is within the
+    /// client's limits. The bids that take part are all that could be opened
+    /// the first time, and those that stand by after that. `proof` shows that
+    /// the outcome, and `budget`, follow from what was sealed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn award(env: &Env, job: u32, winner: u32, price: u64, time: u32, budget: u64, unreadable: Vec<Unreadable>, proof: BytesN<256>) {
+        Self::config(env).operator.require_auth();
+        let mut j = Self::job(env, job);
+        let now = env.ledger().timestamp();
+        assert_with_error!(env, j.state == State::Open || j.state == State::Rematch, Error::WrongState);
+        assert_with_error!(env, now >= j.closes_at, Error::BiddingOpen);
+        assert_with_error!(env, budget as i128 <= j.terms.lock, Error::OverTheLock);
         for u in unreadable.iter() {
-            assert_with_error!(env, u.slot < a.bids && a.unreadable & (1 << u.slot) == 0, Error::InvalidOutcome);
-            a.unreadable |= 1 << u.slot;
-            BidUnreadable { auction, host_id: a.hosts.get_unchecked(u.slot), shared: u.shared, proof: u.proof }.publish(env);
+            let bit = 1u32.checked_shl(u.slot).unwrap_or(0);
+            assert_with_error!(env, j.state == State::Open && u.slot < j.bids && j.unreadable & bit == 0, Error::InvalidOutcome);
+            j.unreadable |= bit;
+            BidUnreadable { job, host_id: j.hosts.get_unchecked(u.slot), shared: u.shared, proof: u.proof }.publish(env);
         }
-        let taking_part = ((1u32 << a.bids) - 1) & !a.unreadable;
-        match proof {
-            Some(proof) => assert_with_error!(env, verifier::holds(env, &statement(env, &a, taking_part, winner, price), &proof), Error::ProofFailed),
-            None => assert_with_error!(env, taking_part == 0 && winner == NOBODY && price == 0, Error::ProofFailed),
-        }
+        j.budget = budget;
+        j.winner = winner;
+        j.price = price;
+        j.time = time;
+        assert_with_error!(env, verifier::holds(env, &statement(env, &j), &proof), Error::ProofFailed);
 
         if winner == NOBODY {
-            a.state = State::NoWinner;
-            NoWinner { auction, bids: a.bids }.publish(env);
-        } else {
-            a.state = State::Awarded;
-            a.winner = a.hosts.get(winner).unwrap_or_else(|| panic_with_error!(env, Error::InvalidOutcome));
-            a.price = price;
-            a.accept_by = now + ACCEPT_WITHIN;
-            let mut host = Self::get_host(env, a.winner);
-            host.pending += 1;
-            host.won += 1;
-            Self::save_host(env, &host);
-            AuctionAwarded { auction, winner: a.winner, price, bids: a.bids }.publish(env);
-        }
-        Self::save_auction(env, &a);
-        Self::bump_instance(env);
-    }
-
-    /// The winner confirms that it does the job. Auth: the account of the host's key.
-    ///
-    /// The job may start (and even end) before this is in a ledger, so
-    /// confirming a job that was paid already is fine.
-    pub fn accept(env: &Env, auction: u32) {
-        let mut a = Self::auction(env, auction);
-        assert_with_error!(env, a.winner != NOBODY, Error::WrongState);
-        let mut host = Self::get_host(env, a.winner);
-        host_account(env, &host).require_auth();
-        if a.state == State::Paid {
+            let how = if j.state == State::Open { State::NoWinner } else { State::Missed };
+            Self::end(env, &mut j, how, 0, 0);
             return;
         }
-        assert_with_error!(env, a.state == State::Awarded, Error::WrongState);
-        assert_with_error!(env, env.ledger().timestamp() <= a.accept_by, Error::TooLate);
-        a.state = State::Accepted;
-        Self::save_auction(env, &a);
-        host.pending -= 1;
-        Self::save_host(env, &host);
-        Accepted { auction, host_id: a.winner }.publish(env);
+        // The proof only holds for a place that has a bid.
+        let host_id = j.hosts.get_unchecked(winner);
+        let mut host = Self::host(env, host_id);
+        host.won += 1;
+        save_host(env, &host);
+        // While others stand by, the whole budget stays, as the next one may cost more.
+        let others = j.waiting() & !(1 << winner);
+        if j.state == State::Open {
+            Self::release(env, &j, !(others | 1 << winner));
+        }
+        let keep = if others == 0 { price as i128 } else { budget as i128 };
+        Self::refund(env, &mut j, keep);
+        j.state = State::Working;
+        j.started_at = now;
+        j.due_at = now + time as u64;
+        save_job(env, &j);
+        JobAwarded { job, host_id, price, budget, due_at: j.due_at }.publish(env);
     }
 
-    /// Take the stake of a winner that did not accept in time, and suspend it
-    /// until its owner sets it active again. Anyone may call this. Nobody in the
-    /// auction gains from it: the stake goes to the market's admin.
-    pub fn forfeit(env: &Env, auction: u32) -> i128 {
-        let mut a = Self::auction(env, auction);
-        assert_with_error!(env, a.state == State::Awarded, Error::WrongState);
-        assert_with_error!(env, env.ledger().timestamp() > a.accept_by, Error::TooEarly);
-        let mut host = Self::get_host(env, a.winner);
-        let amount = Self::config(env).stake.min(host.bond);
-        host.bond -= amount;
-        host.pending -= 1;
-        host.missed += 1;
-        host.active = false;
-        Self::save_host(env, &host);
-        a.state = State::Forfeited;
-        Self::save_auction(env, &a);
-        let total: i128 = env.storage().instance().get(&DataKey::Forfeits).unwrap_or(0);
-        env.storage().instance().set(&DataKey::Forfeits, &(total + amount));
-        Self::bump_instance(env);
-        Forfeited { auction, host_id: a.winner, amount }.publish(env);
+    /// Call off a job that has no winner. The client gets its money back, and the hosts their deposits.
+    ///
+    /// - The client can, as long as nobody has bid.
+    /// - Anyone can, once bidding is over and nobody has bid.
+    /// - The operator can, once bidding is over: the client's budget may not
+    ///   open, or be more than it locked.
+    /// - Anyone can, if the operator does not award the job in time.
+    pub fn cancel(env: &Env, job: u32) {
+        let mut j = Self::job(env, job);
+        let now = env.ledger().timestamp();
+        let (over, too_late) = match j.state {
+            State::Open => (now >= j.closes_at, now >= j.closes_at + AWARD_WITHIN),
+            State::Rematch => (true, now >= j.due_at),
+            _ => panic_with_error!(env, Error::WrongState),
+        };
+        if !(too_late || over && j.bids == 0) {
+            if over {
+                Self::config(env).operator.require_auth();
+            } else {
+                assert_with_error!(env, j.bids == 0, Error::BiddingOpen);
+                j.client.require_auth();
+            }
+        }
+        let how = if j.state == State::Rematch { State::Missed } else { State::Cancelled };
+        Self::end(env, &mut j, how, 0, 0);
+    }
+
+    // ── The work ─────────────────────────────────────────────────────────────
+
+    /// Hand in the result, as the hash of what was sealed for the client. Auth: the winner's account.
+    pub fn deliver(env: &Env, job: u32, result: BytesN<32>) {
+        let mut j = Self::job(env, job);
+        let now = env.ledger().timestamp();
+        assert_with_error!(env, j.state == State::Working, Error::WrongState);
+        let host = Self::winner(env, &j);
+        host.account.require_auth();
+        assert_with_error!(env, now <= j.due_at, Error::TooLate);
+        // Nobody needs to stand by any more, and the client gets back what the job does not cost.
+        Self::release(env, &j, j.waiting() & !(1 << j.winner));
+        let price = j.price as i128;
+        Self::refund(env, &mut j, price);
+        j.standby = 0;
+        j.state = State::Delivered;
+        j.due_at = now + j.terms.review_time as u64;
+        j.result = Some(result.clone());
+        save_job(env, &j);
+        ResultDelivered { job, host_id: host.id, result }.publish(env);
+    }
+
+    /// The winner ran out of time: it loses its deposit, and the job goes on without it. Anyone may call this.
+    pub fn expire(env: &Env, job: u32) {
+        let j = Self::job(env, job);
+        assert_with_error!(env, j.state == State::Working, Error::WrongState);
+        assert_with_error!(env, env.ledger().timestamp() > j.due_at, Error::TooEarly);
+        let mut host = Self::winner(env, &j);
+        Self::penalise(env, &j, &mut host);
+        Self::go_on_without(env, j, host.id, true);
+    }
+
+    /// Give a job back right after winning it, for example because the operator
+    /// did not hand it over. Nothing is lost, but it is counted. Auth: the winner's account.
+    pub fn hand_back(env: &Env, job: u32) {
+        let j = Self::job(env, job);
+        assert_with_error!(env, j.state == State::Working, Error::WrongState);
+        let mut host = Self::winner(env, &j);
+        host.account.require_auth();
+        let within = (j.time as u64 / 10).max(HAND_BACK_WITHIN);
+        assert_with_error!(env, env.ledger().timestamp() <= j.due_at.min(j.started_at + within), Error::TooLate);
+        host.handed_back += 1;
+        host.locked -= j.deposit;
+        host.balance += j.deposit;
+        save_host(env, &host);
+        Self::go_on_without(env, j, host.id, false);
+    }
+
+    fn go_on_without(env: &Env, mut j: Job, host_id: u32, slashed: bool) {
+        HostLetDown { job: j.id, host_id, lost: if slashed { j.deposit } else { 0 } }.publish(env);
+        j.tried |= 1 << j.winner;
+        j.winner = NOBODY;
+        if j.waiting() == 0 {
+            Self::end(env, &mut j, State::Missed, 0, 0);
+        } else {
+            j.state = State::Rematch;
+            j.due_at = env.ledger().timestamp() + AWARD_WITHIN;
+            save_job(env, &j);
+        }
+    }
+
+    // ── Paying for it ────────────────────────────────────────────────────────
+
+    /// The client is content: the host is paid, and rated with one to five stars. Auth: client.
+    ///
+    /// This also ends a dispute, and then the client has its deposit back.
+    pub fn approve(env: &Env, job: u32, stars: u32) {
+        let mut j = Self::job(env, job);
+        j.client.require_auth();
+        assert_with_error!(env, (1..=5).contains(&stars), Error::InvalidStars);
+        assert_with_error!(env, j.state == State::Delivered || j.state == State::Disputed, Error::WrongState);
+        if j.state == State::Disputed {
+            pay_out(env, &j.client, j.deposit);
+        }
+        let mut host = Self::winner(env, &j);
+        rate(env, &mut host, j.price as i128, stars as i128 * STAR, 1);
+        if stars >= 3 {
+            host.strikes = host.strikes.saturating_sub(1);
+        }
+        Self::pay_host(env, &mut j, host, stars);
+    }
+
+    /// The client has said nothing in time, which counts as approval, without stars. Anyone may call this.
+    pub fn settle(env: &Env, job: u32) {
+        let mut j = Self::job(env, job);
+        assert_with_error!(env, j.state == State::Delivered, Error::WrongState);
+        assert_with_error!(env, env.ledger().timestamp() > j.due_at, Error::TooEarly);
+        let host = Self::winner(env, &j);
+        Self::pay_host(env, &mut j, host, 0);
+    }
+
+    /// The client is not content. It puts up a deposit as large as the host's,
+    /// and the judge decides who loses theirs. `reason` is the hash of what it
+    /// tells the judge. Auth: client.
+    pub fn reject(env: &Env, job: u32, reason: BytesN<32>) {
+        let mut j = Self::job(env, job);
+        j.client.require_auth();
+        let now = env.ledger().timestamp();
+        assert_with_error!(env, j.state == State::Delivered, Error::WrongState);
+        assert_with_error!(env, now <= j.due_at, Error::TooLate);
+        take_in(env, &j.client, j.deposit);
+        j.state = State::Disputed;
+        j.due_at = now + JUDGE_WITHIN;
+        j.reason = Some(reason.clone());
+        save_job(env, &j);
+        ResultRejected { job, host_id: j.hosts.get_unchecked(j.winner), reason }.publish(env);
+    }
+
+    /// Decide a dispute. Whoever was wrong loses a deposit, half to the other and half to nobody. Auth: judge.
+    pub fn judge(env: &Env, job: u32, pay_host: bool) {
+        Self::config(env).judge.require_auth();
+        let mut j = Self::job(env, job);
+        assert_with_error!(env, j.state == State::Disputed, Error::WrongState);
+        let mut host = Self::winner(env, &j);
+        if pay_host {
+            pay_out(env, &host.account, j.deposit / 2);
+            sink(env, j.deposit - j.deposit / 2);
+            Self::pay_host(env, &mut j, host, 0);
+        } else {
+            pay_out(env, &j.client, j.deposit);
+            Self::penalise(env, &j, &mut host);
+            Self::end(env, &mut j, State::Refunded, 0, 0);
+        }
+    }
+
+    /// The judge has not decided in time: the price is shared, and both have their deposits back. Anyone may call this.
+    pub fn split(env: &Env, job: u32) {
+        let mut j = Self::job(env, job);
+        assert_with_error!(env, j.state == State::Disputed, Error::WrongState);
+        assert_with_error!(env, env.ledger().timestamp() > j.due_at, Error::TooEarly);
+        let mut host = Self::winner(env, &j);
+        host.locked -= j.deposit;
+        host.balance += j.deposit;
+        save_host(env, &host);
+        let half = j.escrow / 2;
+        j.escrow -= half;
+        pay_out(env, &host.account, half);
+        pay_out(env, &j.client, j.deposit);
+        Self::end(env, &mut j, State::Split, half, 0);
+    }
+
+    /// Send somebody the money that could not be sent to them before, for
+    /// example because their account did not take the token. Anyone may call this.
+    pub fn collect(env: &Env, who: Address) -> i128 {
+        let key = DataKey::Credit(who.clone());
+        let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage().persistent().remove(&key);
+        pay_out(env, &who, amount);
         amount
     }
 
-    /// Pay out what no-shows have forfeited so far. Auth: admin.
-    pub fn collect_forfeits(env: &Env, to: Address) -> i128 {
-        Self::config(env).admin.require_auth();
-        let total: i128 = env.storage().instance().get(&DataKey::Forfeits).unwrap_or(0);
-        env.storage().instance().set(&DataKey::Forfeits, &0i128);
-        Self::pay(env, &env.current_contract_address(), &to, total);
-        total
+    // ── Reading ──────────────────────────────────────────────────────────────
+
+    pub fn job_count(env: &Env) -> u32 {
+        env.storage().instance().get(&DataKey::JobCount).unwrap_or(0)
     }
 
-    /// Pay the host for `seconds` of the job at the auction's price, and record it. Auth: relay.
-    ///
-    /// One step, and only once for an auction: a host cannot be paid twice, nor
-    /// recorded as paid without the money having moved.
-    pub fn complete(env: &Env, auction: u32, seconds: u32) -> i128 {
-        let config = Self::config(env);
-        config.relay.require_auth();
-        let mut a = Self::auction(env, auction);
-        assert_with_error!(env, a.state == State::Awarded || a.state == State::Accepted, Error::WrongState);
-        assert_with_error!(env, seconds > 0 && seconds <= a.max_seconds, Error::InvalidAmount);
-        let paid = a.price as i128 * seconds as i128;
-        let mut host = Self::get_host(env, a.winner);
-        if a.state == State::Awarded {
-            host.pending -= 1; // it did the job before its confirmation got here
-        }
-        host.jobs += 1;
-        host.seconds += seconds as u64;
-        host.earned += paid;
-        Self::save_host(env, &host);
-        a.state = State::Paid;
-        a.seconds = seconds;
-        Self::save_auction(env, &a);
-        Self::pay(env, &config.relay, &host.owner, paid);
-        JobPaid { auction, host_id: a.winner, seconds, paid }.publish(env);
-        paid
+    pub fn job(env: &Env, job: u32) -> Job {
+        env.storage().persistent().get(&DataKey::Job(job)).unwrap_or_else(|| panic_with_error!(env, Error::JobNotFound))
     }
 
-    /// Record that an accepted job ended with nothing to pay: it failed, or the renter went away. Auth: relay.
-    pub fn close_unpaid(env: &Env, auction: u32) {
-        Self::config(env).relay.require_auth();
-        let mut a = Self::auction(env, auction);
-        assert_with_error!(env, a.state == State::Accepted, Error::WrongState);
-        a.state = State::Unpaid;
-        Self::save_auction(env, &a);
-        JobUnpaid { auction, host_id: a.winner }.publish(env);
-    }
-
-    pub fn auction_count(env: &Env) -> u32 {
-        env.storage().instance().get(&DataKey::AuctionCount).unwrap_or(0)
-    }
-
-    pub fn auction(env: &Env, auction: u32) -> Auction {
-        env.storage().persistent().get(&DataKey::Auction(auction)).unwrap_or_else(|| panic_with_error!(env, Error::AuctionNotFound))
-    }
-
-    /// The latest `n` auctions (at most 20), newest first.
-    pub fn recent(env: &Env, n: u32) -> Vec<Auction> {
-        let count = Self::auction_count(env);
+    /// The latest `n` jobs (at most 20), newest first, before job `before` if that is not 0.
+    pub fn recent(env: &Env, before: u32, n: u32) -> Vec<Job> {
+        let count = Self::job_count(env);
+        let end = if before == 0 { count } else { before.min(count) };
         let mut out = Vec::new(env);
-        for id in (count.saturating_sub(n.min(20))..count).rev() {
-            if let Some(a) = env.storage().persistent().get::<_, Auction>(&DataKey::Auction(id)) {
-                out.push_back(a);
+        for id in (end.saturating_sub(n.min(20))..end).rev() {
+            if let Some(j) = env.storage().persistent().get::<_, Job>(&DataKey::Job(id)) {
+                out.push_back(j);
             }
         }
         out
     }
 
-    /// A host's sealed box, while it is kept.
-    pub fn sealed(env: &Env, auction: u32, host_id: u32) -> Option<Bytes> {
-        env.storage().temporary().get(&DataKey::Box(auction, host_id))
+    /// A host's sealed bid, or the client's sealed budget (`NOBODY`), while it is kept.
+    pub fn sealed(env: &Env, job: u32, host_id: u32) -> Option<Bytes> {
+        env.storage().temporary().get(&DataKey::Sealed(job, host_id))
     }
 
-    /// The number that ties a commitment to one auction, in this contract, on this network.
-    pub fn tag(env: &Env, auction: u32) -> BytesN<32> {
-        let tag = AuctionTag {
-            auction,
-            domain: symbol_short!("auction"),
-            market: env.current_contract_address(),
-            network: env.ledger().network_id(),
-        };
+    /// The number that ties a bid to one job, in this contract, on this network.
+    pub fn tag(env: &Env, job: u32) -> BytesN<32> {
+        let tag = JobTag { domain: symbol_short!("job"), job, market: env.current_contract_address(), network: env.ledger().network_id() };
         let mut hash = env.crypto().sha256(&tag.to_xdr(env)).to_array();
         hash[0] = 0; // so that it always fits the proof's field
         BytesN::from_array(env, &hash)
     }
 
-    // ── Receipts ─────────────────────────────────────────────────────────────
-
-    /// Anchor the Merkle root of the relay's signed receipts for one payment
-    /// channel. Each new anchor for a channel must cover at least as many
-    /// receipts and at least the same total as the last one. Auth: relay.
-    pub fn anchor_receipts(env: &Env, channel: Address, root: BytesN<32>, count: u32, total: i128) {
-        Self::config(env).relay.require_auth();
-        assert_with_error!(env, total >= 0, Error::InvalidAmount);
-        let key = DataKey::Anchor(channel.clone());
-        if let Some(prev) = env.storage().persistent().get::<_, Anchor>(&key) {
-            assert_with_error!(env, count >= prev.count && total >= prev.total, Error::StaleAnchor);
-        }
-        let anchor = Anchor { root: root.clone(), count, total, ledger: env.ledger().sequence() };
-        env.storage().persistent().set(&key, &anchor);
-        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        Self::bump_instance(env);
-        ReceiptsAnchored { channel, root, count, total }.publish(env);
+    /// What the market owes or keeps, and the part of it that nobody will ever get.
+    pub fn held(env: &Env) -> (i128, i128) {
+        (total(env, &DataKey::Held), total(env, &DataKey::Sunk))
     }
 
-    /// The latest receipt anchor for a channel, if any.
-    pub fn anchor(env: &Env, channel: Address) -> Option<Anchor> {
-        env.storage().persistent().get(&DataKey::Anchor(channel))
+    // ── Steps that several calls share ───────────────────────────────────────
+
+    fn winner(env: &Env, j: &Job) -> Host {
+        Self::host(env, j.hosts.get_unchecked(j.winner))
     }
 
-    // ── Helpers ──────────────────────────────────────────────────────────────
-
-    fn pay(env: &Env, from: &Address, to: &Address, amount: i128) {
-        if amount > 0 {
-            TokenClient::new(env, &Self::config(env).token).transfer(from, to, &amount);
+    /// Unlock the deposits of the bids in these places.
+    fn release(env: &Env, j: &Job, slots: u32) {
+        for slot in (0..j.bids).filter(|s| slots >> s & 1 == 1) {
+            let mut host = Self::host(env, j.hosts.get_unchecked(slot));
+            host.locked -= j.deposit;
+            host.balance += j.deposit;
+            save_host(env, &host);
         }
     }
 
-    fn save_host(env: &Env, host: &Host) {
-        let key = DataKey::Host(host.id);
-        env.storage().persistent().set(&key, host);
-        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    /// Give the client what is in escrow beyond `keep`.
+    fn refund(env: &Env, j: &mut Job, keep: i128) {
+        let back = j.escrow - keep;
+        j.escrow = keep;
+        pay_out(env, &j.client, back);
     }
 
-    fn save_auction(env: &Env, a: &Auction) {
-        let key = DataKey::Auction(a.id);
-        env.storage().persistent().set(&key, a);
-        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    /// Take the deposit of a host that let the job down, and mark it down for it.
+    fn penalise(env: &Env, j: &Job, host: &mut Host) {
+        host.locked -= j.deposit;
+        host.missed += 1;
+        host.strikes += 1;
+        if host.strikes == STRIKES {
+            host.strikes = 0;
+            host.suspended_until = env.ledger().timestamp() + SUSPENDED_FOR;
+        }
+        rate(env, host, j.price as i128, 0, MISS_WEIGHT);
+        save_host(env, host);
+        pay_out(env, &j.client, j.deposit / 2);
+        sink(env, j.deposit - j.deposit / 2);
     }
 
-    fn bump_instance(env: &Env) {
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+    /// Pay the host from the escrow and give it its deposit back. This ends the job.
+    fn pay_host(env: &Env, j: &mut Job, mut host: Host, stars: u32) {
+        let fee = j.escrow * Self::config(env).fee_bps as i128 / 10_000;
+        let paid = j.escrow - fee;
+        j.escrow = 0;
+        sink(env, fee);
+        host.locked -= j.deposit;
+        host.balance += j.deposit;
+        host.done += 1;
+        host.earned += paid;
+        save_host(env, &host);
+        pay_out(env, &host.account, paid);
+        Self::end(env, j, State::Paid, paid, stars);
+    }
+
+    /// The job is over: everything that is still locked for it goes back.
+    fn end(env: &Env, j: &mut Job, how: State, paid: i128, stars: u32) {
+        match j.state {
+            State::Open => Self::release(env, j, u32::MAX),
+            State::Rematch | State::Working => Self::release(env, j, j.waiting()),
+            _ => (),
+        }
+        Self::refund(env, j, 0);
+        j.state = how;
+        j.due_at = 0;
+        save_job(env, j);
+        JobEnded { job: j.id, how, paid, stars }.publish(env);
     }
 }
 
-/// The Stellar account that a host's key controls.
-fn host_account(env: &Env, host: &Host) -> Address {
-    AddressPayload::AccountIdPublicKeyEd25519(host.host_key.clone()).to_address(env)
+impl Job {
+    /// The bids that still stand by for this job.
+    fn waiting(&self) -> u32 {
+        self.standby & !self.tried & !self.unreadable
+    }
+
+    /// The bids that take part in the award being made.
+    fn taking_part(&self) -> u32 {
+        if self.state == State::Open {
+            ((1u32 << self.bids) - 1) & !self.unreadable
+        } else {
+            self.waiting()
+        }
+    }
+}
+
+/// Count a job towards a host's rating: `points` out of 1000, `times` as heavy as usual.
+fn rate(env: &Env, host: &mut Host, price: i128, points: i128, times: i128) {
+    let unit = Market::config(env).rating_unit;
+    let weight = price.min(unit) * times;
+    host.points += points * weight;
+    host.weight += weight;
+    host.rating = ((FIRST_RATING * FIRST_WEIGHT * unit + host.points) / (FIRST_WEIGHT * unit + host.weight)) as u32;
+}
+
+// ── Money ────────────────────────────────────────────────────────────────────
+
+fn total(env: &Env, key: &DataKey) -> i128 {
+    env.storage().instance().get(key).unwrap_or(0)
+}
+
+fn add_to(env: &Env, key: &DataKey, amount: i128) {
+    if amount != 0 {
+        env.storage().instance().set(key, &(total(env, key) + amount));
+    }
+}
+
+fn token(env: &Env) -> TokenClient<'_> {
+    TokenClient::new(env, &Market::config(env).token)
+}
+
+fn take_in(env: &Env, from: &Address, amount: i128) {
+    assert_with_error!(env, amount >= 0, Error::InvalidAmount);
+    if amount > 0 {
+        token(env).transfer(from, env.current_contract_address(), &amount);
+        add_to(env, &DataKey::Held, amount);
+    }
+}
+
+/// Claim money that came in without the market having asked for it.
+fn claim_paid_in(env: &Env, amount: i128) {
+    let there = token(env).balance(&env.current_contract_address()) - total(env, &DataKey::Held);
+    assert_with_error!(env, amount >= 0 && amount <= there, Error::NotPaidIn);
+    add_to(env, &DataKey::Held, amount);
+}
+
+/// Send money. If the other side does not take it, it is kept for them, so
+/// that nobody can hold up a job by refusing their own money.
+fn pay_out(env: &Env, to: &Address, amount: i128) {
+    if amount == 0 {
+        return;
+    }
+    if let Ok(Ok(())) = token(env).try_transfer(&env.current_contract_address(), to, &amount) {
+        add_to(env, &DataKey::Held, -amount);
+    } else {
+        let key = DataKey::Credit(to.clone());
+        let before: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage().persistent().set(&key, &(before + amount));
+        env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+}
+
+/// Keep money for good. Nothing in this contract can pay it out.
+fn sink(env: &Env, amount: i128) {
+    add_to(env, &DataKey::Sunk, amount);
+}
+
+// ── Storage ──────────────────────────────────────────────────────────────────
+
+fn save_host(env: &Env, host: &Host) {
+    let key = DataKey::Host(host.id);
+    env.storage().persistent().set(&key, host);
+    env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn save_job(env: &Env, job: &Job) {
+    let key = DataKey::Job(job.id);
+    env.storage().persistent().set(&key, job);
+    env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Keep a sealed box until its job cannot be awarded any more, and a day longer.
+fn keep_sealed(env: &Env, job: &Job, host_id: u32, sealed: &Bytes) {
+    let seconds = job.terms.window as u64 + job.terms.max_time as u64 + DAY;
+    let ledgers = ((seconds / 5) as u32).min(env.storage().max_ttl());
+    let key = DataKey::Sealed(job.id, host_id);
+    env.storage().temporary().set(&key, sealed);
+    env.storage().temporary().extend_ttl(&key, ledgers, ledgers);
+}
+
+// ── The proof ────────────────────────────────────────────────────────────────
+
+/// Whether these bytes are a number the proof can take. A larger one would come back as another number.
+fn fits_proof(commitment: &BytesN<32>) -> bool {
+    Fr::from_bytes(commitment.clone()).to_bytes() == *commitment
 }
 
 /// The first beacon round that comes out at `time` or later.
@@ -844,40 +770,39 @@ fn round_at(config: &Config, time: u64) -> u64 {
     time.saturating_sub(config.beacon_genesis).div_ceil(config.beacon_period) + 1
 }
 
-/// The numbers the clearing proof is about, in the order zk/circuit expects them.
-/// All but the outcome come from what is stored here.
-fn statement(env: &Env, a: &Auction, taking_part: u32, winner: u32, price: u64) -> [Fr; verifier::PUBLIC_INPUTS] {
+/// The numbers the award proof is about, in the order zk/circuit expects them,
+/// for a job with its outcome filled in.
+fn statement(env: &Env, j: &Job) -> [Fr; verifier::PUBLIC_INPUTS] {
     let number = |hi: u128, lo: u128| {
         let mut bytes = [0u8; 32];
         bytes[..16].copy_from_slice(&hi.to_be_bytes());
         bytes[16..].copy_from_slice(&lo.to_be_bytes());
         Fr::from_bytes(BytesN::from_array(env, &bytes))
     };
-    let small = |x: u64| number(0, x as u128);
-    let four_ids = |from: u32| {
-        (from..from + 4).rev().fold(0u128, |all, slot| {
-            let id = a.hosts.get_unchecked(slot);
-            (all << 32) | if id == NOBODY { 0 } else { id as u128 }
-        })
-    };
-    let commitment = |slot: u32| Fr::from_bytes(a.commitments.get_unchecked(slot));
-    [
-        Fr::from_bytes(Market::tag(env, a.id)),
-        number(0, four_ids(0)),
-        number(0, four_ids(4)),
-        commitment(0),
-        commitment(1),
-        commitment(2),
-        commitment(3),
-        commitment(4),
-        commitment(5),
-        commitment(6),
-        commitment(7),
-        small(taking_part as u64),
-        small(if winner == NOBODY { SLOTS as u64 } else { winner as u64 }),
-        small(price),
-        small(a.max_price),
-    ]
+    let small = |x: u128| number(0, x);
+    let mut out = core::array::from_fn(|_| small(0));
+    out[0] = Fr::from_bytes(Market::tag(env, j.id));
+    // Bidders, four to a number: 48 bits each, the first one lowest.
+    for four in 0..SLOTS / 4 {
+        let who = |i: u32| {
+            let slot = 4 * four + i;
+            let id = j.hosts.get_unchecked(slot);
+            if id == NOBODY { 0 } else { id as u128 | (j.ratings.get_unchecked(slot) as u128) << 32 }
+        };
+        let (third, fourth) = (who(2), who(3));
+        out[1 + four as usize] = number(third >> 32 | fourth << 16, who(0) | who(1) << 48 | third << 96);
+    }
+    for slot in 0..SLOTS {
+        out[5 + slot as usize] = Fr::from_bytes(j.commitments.get_unchecked(slot));
+    }
+    let w = &j.terms.weights;
+    out[21] = small(j.taking_part() as u128);
+    out[22] = Fr::from_bytes(j.terms.budget.clone());
+    out[23] = small(j.budget as u128);
+    out[24] = small(j.terms.max_time as u128 | (w.price as u128) << 32 | (w.rating as u128) << 40 | (w.time as u128) << 48);
+    out[25] = small(if j.winner == NOBODY { SLOTS as u128 } else { j.winner as u128 });
+    out[26] = small(j.price as u128 | (j.time as u128) << 64);
+    out
 }
 
 #[cfg(test)]

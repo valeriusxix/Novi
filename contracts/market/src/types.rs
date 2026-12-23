@@ -1,0 +1,255 @@
+//! What the market stores, and the ways it can refuse a call.
+use soroban_sdk::{contracterror, contracttype, Address, BytesN, String, Symbol, Vec};
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    InvalidConfig = 1,
+    InvalidAmount = 2,
+    /// The money the operator says was paid in is not there.
+    NotPaidIn = 3,
+
+    HostNotFound = 10,
+    AccountInUse = 11,
+    LabelTooLong = 12,
+    Suspended = 13,
+
+    JobNotFound = 20,
+    InvalidTerms = 21,
+    BiddingClosed = 22,
+    BiddingOpen = 23,
+    JobFull = 24,
+    AlreadyBid = 25,
+    InvalidBid = 26,
+    OwnJob = 27,
+
+    WrongState = 30,
+    InvalidOutcome = 31,
+    OverTheLock = 32,
+    ProofFailed = 33,
+    TooEarly = 34,
+    TooLate = 35,
+    InvalidStars = 36,
+}
+
+/// What the market is set up with.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Config {
+    /// Can replace the operator and the judge, and marks hosts as verified.
+    pub admin: Address,
+    /// Opens the bids once their time has come and awards each job, with a proof.
+    pub operator: Address,
+    /// Decides when a client rejects a result.
+    pub judge: Address,
+    /// Everything is paid in this token.
+    pub token: Address,
+    /// The operator's key (ristretto255) that bids and budgets are sealed for.
+    pub seal_key: BytesN<32>,
+    /// Taken from every payment to a host, in hundredths of a percent, and
+    /// never paid to anyone. It is what a made-up job costs somebody who wants
+    /// to buy a rating with jobs for themselves.
+    pub fee_bps: u32,
+    /// A job of this price counts in full towards a host's rating, and a smaller one for less.
+    pub rating_unit: i128,
+    /// The public random beacon (drand) whose rounds open the seals: the time of its first round, and seconds between rounds.
+    pub beacon_genesis: u64,
+    pub beacon_period: u64,
+}
+
+/// Somebody, or some agent, with compute to offer.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Host {
+    pub id: u32,
+    /// Signs the host's bids and results, puts up its deposits and is paid.
+    pub account: Address,
+    /// Jobs are sealed for this key (ristretto255) before they are handed over.
+    pub box_key: BytesN<32>,
+    pub name: String,
+    /// Free text, for example "RTX 4090 24GB".
+    pub hardware: String,
+    /// Set by the admin. Stands in for a check of the hardware (mocked in this build).
+    pub verified: bool,
+    /// Money it has here and may take out or bid with.
+    pub balance: i128,
+    /// Money that is locked as deposits.
+    pub locked: i128,
+    /// Out of 1000.
+    pub rating: u32,
+    /// What the rating is made of: stars times 200, and how much each counted.
+    pub points: i128,
+    pub weight: i128,
+    /// Misses that good work has not made up for yet. The third suspends the host.
+    pub strikes: u32,
+    pub suspended_until: u64,
+    pub won: u32,
+    pub done: u32,
+    /// Jobs it won and did not deliver in time, or whose result the judge turned down.
+    pub missed: u32,
+    /// Jobs it gave back right after winning.
+    pub handed_back: u32,
+    pub earned: i128,
+}
+
+/// What counts for how much when the winner is picked. Adds up to 100.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Weights {
+    pub price: u32,
+    pub rating: u32,
+    pub time: u32,
+}
+
+/// What a client asks for.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Terms {
+    /// The kind of work, for hosts that bid by themselves.
+    pub kind: Symbol,
+    /// What everybody may know: enough to judge the job and price it.
+    pub summary: String,
+    /// Salted hash of the full job, which only the winner gets.
+    pub details: BytesN<32>,
+    /// Results are sealed for this key (ristretto255).
+    pub reply_key: BytesN<32>,
+    /// What the client puts in escrow. Everybody can see it, so it should be a
+    /// round number above the budget. What the winner does not cost goes back.
+    pub lock: i128,
+    /// Commitment to the budget, which stays sealed until bidding ends.
+    pub budget: BytesN<32>,
+    pub weights: Weights,
+    /// Seconds bidding stays open.
+    pub window: u32,
+    /// The most seconds a host may ask for the job.
+    pub max_time: u32,
+    /// Seconds the client has to look at the result. If it says nothing, the host is paid.
+    pub review_time: u32,
+    /// Whether the job goes to the next best bid if the winner lets it down.
+    pub fallback: bool,
+}
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum State {
+    /// Taking bids, or waiting for the operator to award it.
+    Open = 0,
+    /// The winner is at work.
+    Working = 1,
+    /// There is a result, for the client to approve or reject.
+    Delivered = 2,
+    /// The client rejected the result, and the judge has to decide.
+    Disputed = 3,
+    /// The winner let the job down, and the next best bid takes over.
+    Rematch = 4,
+
+    // How it can end:
+    /// The host was paid.
+    Paid = 5,
+    /// No bid was within the client's limits.
+    NoWinner = 6,
+    /// The winner let the job down and nobody took over. The client has its money back.
+    Missed = 7,
+    /// Called off before there was a winner. The client has its money back.
+    Cancelled = 8,
+    /// The judge sided with the client, which has its money back.
+    Refunded = 9,
+    /// The judge never decided, so they shared.
+    Split = 10,
+}
+
+/// One job, from its first bid to its end. Its size hardly changes as bids
+/// come in, so bids that arrive together do not outgrow what each was sent with.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Job {
+    pub id: u32,
+    pub state: State,
+    pub client: Address,
+    pub terms: Terms,
+    pub opened_at: u64,
+    /// Bids are taken before this time.
+    pub closes_at: u64,
+    /// The beacon round that opens the seals.
+    pub round: u64,
+    /// What each bidder puts up, and what a client that rejects a result does.
+    pub deposit: i128,
+    /// The client's money that is here now.
+    pub escrow: i128,
+    /// The budget, once bidding is over (0 before that).
+    pub budget: u64,
+
+    /// Bids so far.
+    pub bids: u32,
+    /// The bidders in the order they came, `SLOTS` long, with `NOBODY` in the empty places.
+    pub hosts: Vec<u32>,
+    /// Their ratings when they bid, in the same places.
+    pub ratings: Vec<u32>,
+    /// Their commitments, in the same places. Zero where empty.
+    pub commitments: Vec<BytesN<32>>,
+    /// Bids that stand by in case the winner lets the job down. One bit for each place, like the next two.
+    pub standby: u32,
+    /// Bids the operator could not open.
+    pub unreadable: u32,
+    /// Bids that won and then let the job down.
+    pub tried: u32,
+
+    /// The winner's place among the bids, or `NOBODY`.
+    pub winner: u32,
+    /// What it asked, and the time it promised to take.
+    pub price: u64,
+    pub time: u32,
+    pub started_at: u64,
+    /// When the next step has to be taken: the result (working), the client's
+    /// answer (delivered), the judge's (disputed) or the new award (rematch).
+    pub due_at: u64,
+    /// Hash of the sealed result.
+    pub result: Option<BytesN<32>>,
+    /// Hash of why the client rejected it.
+    pub reason: Option<BytesN<32>>,
+}
+
+/// What makes a job's tag, which its bids are bound to.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobTag {
+    pub domain: Symbol,
+    pub job: u32,
+    pub market: Address,
+    pub network: BytesN<32>,
+}
+
+/// The operator's evidence that a bid cannot be opened: the secret it shares
+/// with that box, and a proof that this is the right one
+/// (packages/core/src/seal.ts). With the beacon's public signature for the
+/// round, anyone can then try the box themselves. Nothing on chain can do that,
+/// so it is published, not checked.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unreadable {
+    pub slot: u32,
+    pub shared: BytesN<32>,
+    pub proof: BytesN<64>,
+}
+
+#[contracttype]
+pub enum DataKey {
+    Config,
+    HostCount,
+    JobCount,
+    /// Everything the market owes or keeps. What it has beyond this was just
+    /// paid in from outside, and the operator says what for.
+    Held,
+    /// The part of it that nobody gets: half of each lost deposit, and the fees.
+    Sunk,
+    Host(u32),
+    /// The id of the host with this account.
+    HostOf(Address),
+    Job(u32),
+    /// A host's sealed bid for a job, or the client's budget (`NOBODY`).
+    Sealed(u32, u32),
+    /// Money that could not be sent to this address. `collect` tries again.
+    Credit(Address),
+}

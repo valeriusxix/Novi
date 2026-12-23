@@ -494,14 +494,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "channel"
-version = "0.0.0"
-dependencies = [
- "ed25519-dalek",
- "soroban-sdk",
-]
-
-[[package]]
 name = "chrono"
 version = "0.4.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1171,8 +1163,6 @@ dependencies = [
  "ark-groth16",
  "ark-std 0.5.0",
  "auction-circuit",
- "channel",
- "ed25519-dalek",
  "hex-literal",
  "rand_chacha",
  "soroban-sdk",

@@ -3,12 +3,13 @@
 //! Plain exports and a fixed byte layout instead of generated bindings; the
 //! other side is packages/prover/src/prover.ts. Numbers are highest byte first.
 //!
-//! `prove` takes: a random seed (32), the auction's tag (32), the renter's
-//! maximum (8), then for each of the 8 slots a kind (0 empty, 1 opened,
-//! 2 unreadable), the host id (4), the price (8), the salt (32) and the
-//! commitment (32). The last three only count where the kind needs them.
-//! It answers: the winner's slot (1; 8 for none), the clearing price (8) and
-//! the proof (256).
+//! `prove` takes: a random seed (32), the job's tag (32), the client's budget (8)
+//! and its salt (32), the time limit (4) and the weights of price, rating and
+//! time (3). Then for each of the 16 slots a kind (0 empty, 1 opened, 2 out),
+//! the host's id (4) and rating (2), the price (8), the time (4), the salt (32)
+//! and the commitment (32). The last four only count where the kind needs them.
+//! It answers: the winner's slot (1; 16 for none), its price (8) and time (4),
+//! and the proof (256).
 #![no_std]
 
 extern crate alloc;
@@ -17,13 +18,13 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use ark_bn254::Bn254;
 use ark_groth16::ProvingKey;
 use ark_std::rand::SeedableRng;
-use auction_circuit::{fr_from_be, groth16, Auction, Bid, Slot, SLOTS};
+use auction_circuit::{fr_from_be, groth16, Award, Bid, Offer, Slot, Terms, SLOTS};
 use rand_chacha::ChaCha20Rng;
 
-const HEAD: usize = 32 + 32 + 8;
-const PER_SLOT: usize = 1 + 4 + 8 + 32 + 32;
+const HEAD: usize = 32 + 32 + 8 + 32 + 4 + 3;
+const PER_SLOT: usize = 1 + 4 + 2 + 8 + 4 + 32 + 32;
 const INPUT: usize = HEAD + SLOTS * PER_SLOT;
-const OUTPUT: usize = 1 + 8 + groth16::PROOF_BYTES;
+const OUTPUT: usize = 1 + 8 + 4 + groth16::PROOF_BYTES;
 
 /// Room for `len` bytes, for the caller to fill and hand to `load_key` or `prove`, which free it.
 #[no_mangle]
@@ -49,7 +50,7 @@ pub unsafe extern "C" fn load_key(ptr: *mut u8, len: usize) -> *const ProvingKey
     }
 }
 
-/// Clear an auction and prove it. Returns where the answer is, or 0 if the input makes no sense.
+/// Award a job by the rules and prove it. Returns where the answer is, or 0 if the input makes no sense.
 ///
 /// # Safety
 /// See `take`; `key` must come from `load_key`.
@@ -67,24 +68,36 @@ fn run(key: &ProvingKey<Bn254>, input: &[u8]) -> Option<[u8; OUTPUT]> {
         return None;
     }
     let bytes32 = |at: usize| -> [u8; 32] { input[at..at + 32].try_into().unwrap() };
-    let number = |at: usize| u64::from_be_bytes(input[at..at + 8].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_be_bytes(input[at..at + 8].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_be_bytes(input[at..at + 4].try_into().unwrap());
+    let terms = Terms {
+        budget: u64_at(64),
+        budget_salt: fr_from_be(&bytes32(72))?,
+        max_time: u32_at(104),
+        weights: input[108..111].try_into().unwrap(),
+    };
     let mut slots = [Slot::Empty; SLOTS];
     for (i, slot) in slots.iter_mut().enumerate() {
         let at = HEAD + i * PER_SLOT;
-        let host_id = u32::from_be_bytes(input[at + 1..at + 5].try_into().unwrap());
+        let host_id = u32_at(at + 1);
+        let rating = u16::from_be_bytes(input[at + 5..at + 7].try_into().unwrap());
         *slot = match input[at] {
             0 => Slot::Empty,
-            1 => Slot::Opened(Bid { host_id, price: number(at + 5), salt: fr_from_be(&bytes32(at + 13))? }),
-            2 => Slot::Unreadable { host_id, commitment: fr_from_be(&bytes32(at + 45))? },
+            1 => {
+                let offer = Offer { price: u64_at(at + 7), time: u32_at(at + 15) };
+                Slot::Opened(Bid { host_id, rating, offer, salt: fr_from_be(&bytes32(at + 19))? })
+            }
+            2 => Slot::Out { host_id, rating, commitment: fr_from_be(&bytes32(at + 51))? },
             _ => return None,
         };
     }
-    let auction = Auction::cleared(fr_from_be(&bytes32(32))?, number(64), slots);
-    let proof = groth16::prove(key, &auction, &mut ChaCha20Rng::from_seed(bytes32(0))).ok()?;
+    let award = Award::by_the_rules(fr_from_be(&bytes32(32))?, terms, slots);
+    let proof = groth16::prove(key, &award, &mut ChaCha20Rng::from_seed(bytes32(0))).ok()?;
     let mut out = [0u8; OUTPUT];
-    out[0] = auction.outcome.winner as u8;
-    out[1..9].copy_from_slice(&auction.outcome.price.to_be_bytes());
-    out[9..].copy_from_slice(&proof);
+    out[0] = award.winner as u8;
+    out[1..9].copy_from_slice(&award.offer.price.to_be_bytes());
+    out[9..13].copy_from_slice(&award.offer.time.to_be_bytes());
+    out[13..].copy_from_slice(&proof);
     Some(out)
 }
 

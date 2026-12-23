@@ -1,4 +1,4 @@
-//! Makes the keys for the clearing proof:
+//! Makes the keys for the award proof:
 //!
 //! - `packages/prover/auction.pk`, which the relay proves with;
 //! - `contracts/market/src/vk.rs`, which the market contract checks with.
@@ -24,7 +24,7 @@ fn main() {
 }
 
 fn vk_source(vk: &ark_groth16::VerifyingKey<ark_bn254::Bn254>) -> String {
-    let mut s = String::from("//! The verifying key of the clearing proof. Made by zk/setup, together with packages/prover/auction.pk.\nuse hex_literal::hex;\n\n");
+    let mut s = String::from("//! The verifying key of the award proof. Made by zk/setup, together with packages/prover/auction.pk.\nuse hex_literal::hex;\n\n");
     let g1 = |p: &G1Affine| hex(&g1_bytes(p));
     writeln!(s, "pub const ALPHA: [u8; 64] = {};", g1(&vk.alpha_g1)).unwrap();
     for (name, p) in [("BETA", &vk.beta_g2), ("GAMMA", &vk.gamma_g2), ("DELTA", &vk.delta_g2)] {
