@@ -182,7 +182,7 @@ export interface SendOptions {
   onSigned?: (tx: TxRef) => void | Promise<void>
   /** A Soroban operation is simulated first to get its resources and fee. Classic ones are not. */
   soroban?: boolean
-  /** The most the network may ask for a Soroban operation, in stroops. Default: whatever it asks. */
+  /** The most a transaction with a Soroban operation may pay in fees, in stroops. Default: whatever the RPC says it takes. */
   maxFee?: number
   /** Ledger entries for operations that take them from the footprint (extending their life). */
   sorobanData?: xdr.SorobanTransactionData
@@ -216,8 +216,10 @@ async function prepare(server: rpc.Server, tx: Transaction, maxFee = Infinity): 
   const sim = await simulate(server, tx)
   // The contract refuses the call as things stand. Unlike an RPC that does not answer, that is a definite no.
   if (rpc.Api.isSimulationError(sim)) throw new TxRejectedError(`the call was refused before it was sent: ${sim.error}`)
-  if (Number(sim.minResourceFee) > maxFee) throw new TxRejectedError(`the call would cost ${sim.minResourceFee} stroops in fees, which is more than allowed`)
-  return rpc.assembleTransaction(tx, sim).build()
+  const ready = rpc.assembleTransaction(tx, sim).build()
+  // What it pays is in the transaction itself. The RPC also names a price next to that (`minResourceFee`), which can be another one.
+  if (!(Number(ready.fee) <= maxFee)) throw new TxRejectedError(`the call would cost ${ready.fee} stroops in fees, which is more than allowed`)
+  return ready
 }
 
 /** Build, simulate, sign, send and wait for one Soroban operation (or a classic one, with `soroban: false`). */
@@ -512,6 +514,21 @@ export function signerOfCall({ auth }: SignedCall): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Whether a signed call has taken effect, whoever sent it. The network keeps a
+ * mark for each signature that has counted, for as long as it would be good.
+ */
+export async function hasCounted(server: rpc.Server, { auth }: SignedCall): Promise<boolean> {
+  const marks = auth.map((e) => {
+    const { credentials: c } = xdr.SorobanAuthorizationEntry.fromXdr(e, 'base64')
+    const given = c.type === 'sorobanCredentialsAddress' ? c.address : c.type === 'sorobanCredentialsAddressV2' ? c.addressV2 : undefined
+    if (!given) throw new Error('the call is not signed for somebody else to send')
+    const { address: contract, nonce } = given
+    return xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData({ contract, key: xdr.ScVal.scvLedgerKeyNonce(new xdr.ScNonceKey({ nonce })), durability: xdr.ContractDataDurability.temporary }))
+  })
+  return marks.length > 0 && (await server.getLedgerEntries(...marks)).entries.length === marks.length
 }
 
 /** A signature that an account really gave for a call. */

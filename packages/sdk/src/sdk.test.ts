@@ -1,6 +1,6 @@
-import { Address, Keypair, nativeToScVal, xdr, type rpc } from '@stellar/stellar-sdk'
+import { Address, Keypair, nativeToScVal, StrKey, xdr, type rpc } from '@stellar/stellar-sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { budgetTag, CLIENT, coreSecondsIn, detailsHash, KeyCaller, openComplaint, openJob, openOffer, sealHandover, sealKeyFrom, signsTransfer, SponsoredCaller, summarize, TxRejectedError, XLM_SAC_TESTNET, type SignedCall, type Work } from '@market/core'
+import { budgetTag, CLIENT, coreSecondsIn, detailsHash, KeyCaller, openComplaint, openJob, openOffer, sealHandover, sealKeyFrom, signCallUntried, signsTransfer, SponsoredCaller, summarize, TxRejectedError, XLM_SAC_TESTNET, type SignedCall, type Work } from '@market/core'
 import { FakeMarket } from '@market/core/testing'
 import { checkLeftOut, HostClient, lockFor, MarketClient, OperatorError, sponsoredBy } from './index.ts'
 import { postOverX402 } from './x402.ts'
@@ -314,37 +314,68 @@ describe('paying over x402', () => {
 })
 
 describe('calls that the operator sends', () => {
-  const server = { getLatestLedger: async () => ({ sequence: 100 }), simulateTransaction: async () => ({}) } as unknown as rpc.Server
-  const signed: SignedCall = { fn: 'deliver', args: [], auth: ['a signature'] }
-  /** What the operator answers, and what became of the call when the account sent it itself. */
-  async function outcome(status: number, own: () => Promise<{ hash: string }>) {
+  const key = Keypair.random()
+  const market = StrKey.encodeContract(Buffer.alloc(32, 7))
+  const said = (status: number) => async () => Response.json(status === 200 ? { hash: 'theirs' } : { error: `the operator says ${status}` }, { status })
+  /**
+   * What comes of a call, given what the operator answers, whether it has sent
+   * the call, and what becomes of it when the account sends it itself.
+   */
+  async function outcome(operator: () => Promise<Response>, hasSent: boolean, own: () => Promise<{ hash: string }>) {
+    vi.useFakeTimers()
+    const signed = await signCallUntried({ getLatestLedger: async () => ({ sequence: 100 }) } as unknown as rpc.Server, key, market, { fn: 'deliver', args: [] })
+    const { credentials } = xdr.SorobanAuthorizationEntry.fromXdr(signed.auth[0], 'base64')
+    if (credentials.type !== 'sorobanCredentialsAddress') throw new Error('not signed by an account')
+    // What the network keeps of a signature that has counted.
+    const { address: contract, nonce } = credentials.address
+    const mark = xdr.LedgerKey.contractData(new xdr.LedgerKeyContractData({ contract, key: xdr.ScVal.scvLedgerKeyNonce(new xdr.ScNonceKey({ nonce })), durability: xdr.ContractDataDurability.temporary })).toXdr('base64')
+    const server = { getLedgerEntries: async (...keys: xdr.LedgerKey[]) => ({ entries: keys.filter((k) => hasSent && k.toXdr('base64') === mark) }) } as unknown as rpc.Server
+
     vi.spyOn(SponsoredCaller.prototype, 'call').mockImplementation(function (this: SponsoredCaller) {
-      return (this as unknown as { pass: (c: SignedCall, s: rpc.Server, id: string) => Promise<{ hash: string }> }).pass(signed, server, 'C')
+      return (this as unknown as { pass: (c: SignedCall, s: rpc.Server, id: string) => Promise<{ hash: string }> }).pass(signed, server, market)
     })
     const sendSigned = vi.spyOn(KeyCaller.prototype, 'sendSigned').mockImplementation(own)
     const anotherCall = vi.spyOn(KeyCaller.prototype, 'call')
-    const fetchImpl = (async () => Response.json(status === 200 ? { hash: 'theirs' } : { error: `the operator says ${status}` }, { status })) as typeof fetch
     try {
-      const said = await sponsoredBy('https://operator.example', Keypair.random(), fetchImpl).call(server, 'C', { fn: 'deliver', args: [] }).then((r) => r.hash, (e: Error) => e.message)
+      const result = sponsoredBy('https://operator.example', key, operator as typeof fetch).call(server, market, { fn: 'deliver', args: [] }).then((r) => r.hash, (e: Error) => e.message)
+      await vi.advanceTimersByTimeAsync(30_000)
+      const what = await result
       // What the account sends is the very call that it had signed for the operator. A signature counts once, so it cannot happen twice.
       expect(anotherCall).not.toHaveBeenCalled()
       for (const [, , call] of sendSigned.mock.calls) expect(call).toBe(signed)
-      return { said, own: sendSigned.mock.calls.length }
+      return { said: what, own: sendSigned.mock.calls.length }
     } finally {
       vi.restoreAllMocks()
+      vi.useRealTimers()
     }
   }
+  const own = async () => ({ hash: 'own' })
+  const poor = async () => Promise.reject(new Error('there is no such account'))
 
-  it('are sent by the account itself when the operator has no room, and only then', async () => {
-    const own = async () => ({ hash: 'own' })
-    expect(await outcome(200, own)).toEqual({ said: 'theirs', own: 0 })
-    for (const status of [400, 409, 500, 502]) expect(await outcome(status, own)).toEqual({ said: `the operator says ${status}`, own: 0 })
-    for (const status of [429, 503]) expect(await outcome(status, own)).toEqual({ said: 'own', own: 1 })
+  it('are sent by the account itself whenever the operator does not send them, and only then', async () => {
+    expect(await outcome(said(200), true, own)).toEqual({ said: 'theirs', own: 0 })
+    for (const status of [400, 404, 409, 429, 500, 502, 503, 504]) expect(await outcome(said(status), false, own), String(status)).toEqual({ said: 'own', own: 1 })
+    const down = async () => Promise.reject(new TypeError('fetch failed'))
+    expect(await outcome(down, false, own)).toEqual({ said: 'own', own: 1 })
+    // Without money of its own there is nothing else to try, and what the operator said is what there is to know.
+    expect((await outcome(said(503), false, poor)).said).toBe('the operator says 503')
+    expect((await outcome(down, false, poor)).said).toBe('fetch failed')
+  })
+
+  it('go by the network, and not by the operator saying that it has sent them', async () => {
+    expect(await outcome(said(200), false, own)).toEqual({ said: 'own', own: 1 })
+    expect((await outcome(said(200), false, poor)).said).toContain('the network does not show it')
   })
 
   it('happen once, also if the operator sent one after it said that it would not', async () => {
-    const { said } = await outcome(503, async () => Promise.reject(new Error('HostError: Error(Auth, ExistingValue)')))
-    expect(said).toContain('sent this after all')
-    expect((await outcome(503, async () => Promise.reject(new Error('there is no such account')))).said).toBe('the operator says 503')
+    const used = async () => Promise.reject(new Error('HostError: Error(Auth, ExistingValue)'))
+    expect((await outcome(said(503), false, used)).said).toContain('sent this after all')
+    // It had said so, and the network was only slow to show it.
+    expect((await outcome(said(200), false, used)).said).toBe('theirs')
+  })
+
+  it('say what the market has against them, and not what the operator says that it has', async () => {
+    const no = async () => Promise.reject(new TxRejectedError('the call was refused before it was sent: HostError: Error(Contract, #135)'))
+    expect((await outcome(said(409), false, no)).said).toContain('#135')
   })
 })

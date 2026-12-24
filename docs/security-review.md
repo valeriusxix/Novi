@@ -1,5 +1,20 @@
 # Security reviews
 
+## The fourth review, December 2026
+
+A fourth review, of the code at commit `70ffdb3`, found 4 more flaws: two of medium weight and two small ones. None of them is in the contract or the circuit, and none lets anybody take money out of escrow. All 4 are fixed. The contract is the same, so the market that is live can stay. Its programs and the site have to be deployed again.
+
+Each has a test that failed before the fix was made.
+
+| | What was wrong | What is different now | Tests |
+|---|---|---|---|
+| 1 | A host that relied on the operator sent its result itself only if the operator said that it had no room. If the operator was down, answered with any other error or said no, the result was not sent, and the host could miss its deadline and lose its deposit | Whatever the reason, the account sends the same signed call itself, if it has money for the fee. If the market is against the call, the account hears that from the market. A signature counts once, so it cannot happen twice | `sdk.test.ts`: *whenever the operator does not send them*, *say what the market has against them* |
+| 2 | The SDK believed an operator that said it had sent a call. So a dishonest one could keep a result to itself, and the host only found out when its deposit was gone. The same went for approving and rejecting a result | The SDK looks for the mark that the network keeps of a signature that has counted. If it is not there, the account sends the call itself, or says that the network does not show it | `sdk.test.ts`: *go by the network* |
+| 3 | The limit on what a transaction may pay in fees looked at a price that the RPC names, and not at the fee in the transaction, which the RPC also decides. With a wrong answer a transaction could offer some 429 XLM, whatever the limit was | The limit goes by the fee in the transaction that gets signed | `soroban.test.ts`: *costs no more than is allowed* |
+| 4 | The servers were built with `npm install` again, and no longer with `npm ci` (15 of the first review). If `package.json` and the lockfile had ever disagreed, the programs that hold the keys would have been built with versions that nobody had looked at | The build first checks that the two agree, and stops if not. It is still `npm install` that installs, because `npm ci` wants to delete a folder that Railway holds on to | `settings.test.ts`: *what is in the lockfile, or not at all* |
+
+Not changed: over x402 the operator holds a payment and a call that are good for about five minutes. If it says no and sends them after all, the SDK reports a refusal, and a client that posts again has two jobs. Both are its own, with its money in escrow, and an agent's limits count both. And a judge can still decide a case after its week is over, as long as nobody has closed the job.
+
 ## The third review, December 2026
 
 A third review, of the code at commit `07e2389`, found 7 more flaws: one of medium weight and six small ones. None of them is in the contract or the circuit, and none lets anybody take money out of escrow. All 7 are fixed. The contract is the same, so the market that is live can stay. Its programs and the site have to be deployed again.
