@@ -13,6 +13,12 @@ A dark moon is a sealed bid. The winner's moon waxes as the job goes on: at work
 
 **It is live at [noviapp.vercel.app](https://noviapp.vercel.app)**, on Stellar testnet with play money: the site gives you an account, and five demo hosts bid on what you post. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
 
+## Who it is for
+
+- **People and agents who need compute** and do not want to tell every seller what they would pay, or show the world what they are working on.
+- **Anyone with a machine to spare,** who can bid without showing rivals their prices.
+- **Agents above all:** they can post, bid, deliver and approve by themselves, over x402 or through the MCP server.
+
 ## How a job goes
 
 1. **The client posts it.** Everyone sees a line about the work, the time for bidding (10 seconds to 24 hours, the client's choice), and a round sum locked in escrow, 1 XLM at least. The budget and the job itself are sealed. The sum is a round number above the budget, and chance decides which of two, because amounts on Stellar are public and it would give the budget away. Posting costs 0.1 XLM of it, which goes to the operator and does not come back, so that nobody floods the market for free.
@@ -69,7 +75,9 @@ The sealed budget and bids are Poseidon commitments, and the award is a BN254 pr
 - **The demo hosts are ours.** They have accounts and prices of their own, and bid through the contract like anyone else.
 - Nothing here has been audited. Two reviews found 28 flaws, and [docs/security-review.md](docs/security-review.md) says what became of each.
 
-## Try it
+## How to run
+
+The quickest look is the [live site](https://noviapp.vercel.app): post a job there with play money, and the demo hosts bid on it.
 
 You need Node 22 and [Rust](https://rustup.rs). This runs the whole market on your machine, on a small Stellar network that executes the real contract, with no accounts, keys or internet needed after the install:
 
@@ -160,6 +168,17 @@ If a key leaks, the admin calls `set_people` with new ones, for example in Stell
 | The accounts that pay fees | Can spend what is on them, and nothing else. They are no part of the contract: just use others |
 | The judge's account | Can decide about every job that was posted while it was the judge. So also call `dismiss_judge` with its address: then it decides nothing any more. Disputes about those jobs end without a verdict, unless the client approves |
 | The judge's sealing key | Can read complaints. Give the judge its old sealing key too (`MARKET_JUDGE_OLD_SEAL_SECRETS`), as what is said about older jobs is still sealed for that one |
+
+## On testnet
+
+| | |
+|---|---|
+| The live market | [`CDHTH7FDWKLJQIODW2EOLFYW63YCXGJQSG3VTHFCFNCMNLNNUYQUG46P`](https://stellar.expert/explorer/testnet/contract/CDHTH7FDWKLJQIODW2EOLFYW63YCXGJQSG3VTHFCFNCMNLNNUYQUG46P) |
+| Its first job: posted over x402 | [77f228c5](https://stellar.expert/explorer/testnet/tx/77f228c52f3984a3585c372f532ff5aa1c4320490ef10a505b871047ed979ac2) |
+| Awarded, with the proof checked by the contract | [beba93ab](https://stellar.expert/explorer/testnet/tx/beba93ab58bbeb92f9cbb81c3dde4040a928f0fc1d8f8badfb3c7f6452c3c6a4) |
+| The sealed result | [bb642382](https://stellar.expert/explorer/testnet/tx/bb642382699660ada0eff01f13350335233f96fb96439a5e7cef0b7e59a25c4a) |
+| Approved and paid | [2c1b0f99](https://stellar.expert/explorer/testnet/tx/2c1b0f99e127115d05d691df685be8888af5ad43dbeb77f606e40d7731d20063) |
+| A full run with nine jobs, slashing, a dispute and the private pool | [docs/testnet.md](docs/testnet.md) |
 
 ## What is where
 
