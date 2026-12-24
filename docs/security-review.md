@@ -4,7 +4,7 @@
 
 A second review, of the code at commit `06deb4a`, found 13 more flaws: one serious, four of medium weight and eight small ones. Again none of them let anybody take money out of escrow. All 13 are fixed in the code. For two of them, 10 and 11, the owner of the repository also has something to do, and 4 is made costly and not impossible.
 
-Each has tests, but for 10, which is a setting on GitHub. To see that they notice, 28 of the changes were undone in a copy, one at a time, and a test failed each time. `npm run local` also plays through 1 and 6 with the real contract, and pays the bond of 4 and the price of 5.
+Each has tests, but for 10, which is a setting on GitHub. To see that they notice, 28 of the changes were undone in a copy, one at a time, and a test failed each time. `npm run local` also plays through 1 and 6 with the real contract, and pays the bond of 4 and the price of 5. After that everything was run [on testnet](testnet.md).
 
 | | What was wrong | What is different now | Tests |
 |---|---|---|---|

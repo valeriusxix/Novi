@@ -148,7 +148,7 @@ Three programs, each with its own keys, so that they can run in different places
 
 Two things are for you to do, as nobody else can:
 
-- **Before the first run,** make an environment `live` in the repository's settings on GitHub, with yourself as a required reviewer and only the branch `main`. Put `RAILWAY_TOKEN` there, and not into the repository's own secrets, where any workflow on any branch could use it. Protect `main` too.
+- **Before the first run,** make an environment `live` in the repository's settings on GitHub, with yourself as a required reviewer and only the branch `main`. Put `RAILWAY_TOKEN` there, and not into the repository's own secrets, where any workflow on any branch could use it. Protect `main` too. For a private repository GitHub only offers this on paid plans. Until yours is public, put the token into the repository's own secrets, and delete it there once the market is up.
 - **After each run,** call `accept_admin` on the new market with your account, for example in [Stellar's Lab](https://lab.stellar.org). Naming an admin is only an offer, so that a typo cannot leave the market without one.
 
 If a key leaks, the admin calls `set_people` with new ones, for example in Stellar's Lab with a wallet. That takes effect at once, but for the jobs that a judge already has:
