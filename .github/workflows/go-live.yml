@@ -5,8 +5,9 @@ name: Go live
 # Every run makes a new market with new keys, so afterwards the site has to be pointed at it (the
 # last lines of the log say how).
 #
-# Needs one secret, RAILWAY_TOKEN: a project token of a Railway project whose only service deploys
-# this repository (the other two are added here). It can read and replace the keys of everything
+# Needs one secret, RAILWAY_TOKEN: a project token of a Railway project with nothing in it but
+# services that deploy this repository (one is enough: the others are added here, and the ones that
+# Railway makes of the packages by itself are used). It can read and replace the keys of everything
 # that runs there, so it belongs to the environment "live" and not to the repository, where any
 # workflow on any branch could use it. In Settings > Environments, make "live", give it yourself as
 # a required reviewer and only the branch "main", and add the secret there. A private repository on
@@ -24,6 +25,10 @@ on:
         description: Address of your own Stellar testnet account, which becomes the market's admin (G..., never the secret S...)
         type: string
         required: true
+      only_check:
+        description: Only look whether the Railway project is ready, and change nothing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -58,11 +63,18 @@ jobs:
         run: |
           [ -n "$RAILWAY_TOKEN" ] || { echo "::error::There is no secret RAILWAY_TOKEN yet. Nothing was changed. Add it first (see the top of this workflow)."; exit 1; }
           [[ "$MARKET_ADMIN" =~ ^G[A-Z2-7]{55}$ ]] || { echo "::error::The admin has to be the address of an account, which starts with a G."; exit 1; }
+      - name: Check that the Railway project is ready
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: npx tsx scripts/go-live.ts --check
       - run: npm run build:contracts
+        if: '!inputs.only_check'
       - run: npm run testnet:setup
+        if: '!inputs.only_check'
         env:
           MARKET_ADMIN: ${{ inputs.admin }}
       - name: Give the market to Railway, and start it
+        if: '!inputs.only_check'
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
         run: npx tsx scripts/go-live.ts
