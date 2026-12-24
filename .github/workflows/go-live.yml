@@ -9,7 +9,9 @@ name: Go live
 # this repository (the other two are added here). It can read and replace the keys of everything
 # that runs there, so it belongs to the environment "live" and not to the repository, where any
 # workflow on any branch could use it. In Settings > Environments, make "live", give it yourself as
-# a required reviewer and only the branch "main", and add the secret there.
+# a required reviewer and only the branch "main", and add the secret there. A private repository on
+# a free plan cannot do that: put it into the repository's own secrets then (Settings > Secrets and
+# variables > Actions), and delete it there once the market is up.
 #
 # The admin of the market can replace its operator and its judge. That is the one key that is not
 # made here, so that it is neither lost with this run nor on any server: give the address of a
@@ -54,7 +56,7 @@ jobs:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
           MARKET_ADMIN: ${{ inputs.admin }}
         run: |
-          [ -n "$RAILWAY_TOKEN" ] || { echo "::error::Add the secret RAILWAY_TOKEN to the environment live first (see the top of this workflow)."; exit 1; }
+          [ -n "$RAILWAY_TOKEN" ] || { echo "::error::There is no secret RAILWAY_TOKEN yet. Nothing was changed. Add it first (see the top of this workflow)."; exit 1; }
           [[ "$MARKET_ADMIN" =~ ^G[A-Z2-7]{55}$ ]] || { echo "::error::The admin has to be the address of an account, which starts with a G."; exit 1; }
       - run: npm run build:contracts
       - run: npm run testnet:setup
