@@ -178,6 +178,7 @@ If a key leaks, the admin calls `set_people` with new ones, for example in Stell
 | Awarded, with the proof checked by the contract | [beba93ab](https://stellar.expert/explorer/testnet/tx/beba93ab58bbeb92f9cbb81c3dde4040a928f0fc1d8f8badfb3c7f6452c3c6a4) |
 | The sealed result | [bb642382](https://stellar.expert/explorer/testnet/tx/bb642382699660ada0eff01f13350335233f96fb96439a5e7cef0b7e59a25c4a) |
 | Approved and paid | [2c1b0f99](https://stellar.expert/explorer/testnet/tx/2c1b0f99e127115d05d691df685be8888af5ad43dbeb77f606e40d7731d20063) |
+| Its second job, with the last review's fixes in: posted, awarded, paid | [7db9e92d](https://stellar.expert/explorer/testnet/tx/7db9e92daefe62daec1740590754857f534c8925514bc224b74332cdb7b52ea6), [6e6db2e8](https://stellar.expert/explorer/testnet/tx/6e6db2e8c2f0572f4149996b131eb98a763ecff3fc0f78a446bb1a83da115811), [da2491ad](https://stellar.expert/explorer/testnet/tx/da2491ad9ae55efedf47ff0453b75981e71ca43d14246aff98f94fa7b2fccdb4) |
 | A full run with nine jobs, slashing, a dispute and the private pool | [docs/testnet.md](docs/testnet.md) |
 
 ## What is where
