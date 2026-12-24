@@ -71,6 +71,19 @@ function follow(story: string, client: MarketClient, id: number, there: (job: Jo
   })
 }
 
+/**
+ * One posting after the other. Jobs are numbered in the order in which they
+ * come, so of those that are sent at the same moment a ledger takes one, and the
+ * rest try again. With nine of them and half a minute of bidding, the last ones
+ * would come when their own time is nearly over.
+ */
+let postings: Promise<unknown> = Promise.resolve()
+function inTurn<T>(post: () => Promise<T>): Promise<T> {
+  const mine = postings.then(post)
+  postings = mine.catch(() => undefined)
+  return mine
+}
+
 const inState = (...states: JobState[]) => (job: Job) => states.includes(job.state)
 
 async function balanceOf(account: string): Promise<bigint> {
@@ -95,7 +108,7 @@ function checkWinner(job: Job): void {
 async function direct(): Promise<void> {
   const client = new MarketClient({ market, key: key(s, 'client') })
   const work: Work = MODEL ? { kind: 'generate', prompt: 'The Moon is', maxTokens: 24 } : { kind: 'primes', n: 100_000_000 }
-  const { id, hash, full } = await client.post(posting(work))
+  const { id, hash, full } = await inTurn(() => client.post(posting(work)))
   logTx(s, `job ${id} is posted, with ${stroopsToXlm((await market.job(id)).terms.lock)} XLM locked`, hash!)
 
   // While bidding is on, nobody can tell the budget, and what a host sent is a box.
@@ -130,7 +143,7 @@ async function overX402(): Promise<void> {
   const agentKey = await freshAccount(xlmToStroops('10'))
   const agent = new MarketClient({ market, key: agentKey, caller: sponsoredBy(OPERATOR, agentKey) })
   const before = await balanceOf(agent.key.publicKey())
-  const posted = await postOverX402(agent, posting({ kind: 'hash', input: 'full moon', rounds: 3_000_000 }, { weights: { price: 20, rating: 20, time: 60 } }), { operator: OPERATOR })
+  const posted = await inTurn(() => postOverX402(agent, posting({ kind: 'hash', input: 'full moon', rounds: 3_000_000 }, { weights: { price: 20, rating: 20, time: 60 } }), { operator: OPERATOR }))
   check('the job was paid for over x402, in the same transaction', posted.payment?.transaction === posted.hash, posted.payment)
   logTx(s, `x402: ${stroopsToXlm(posted.payment!.amount)} XLM go straight into escrow, and job ${posted.id} is posted with them`, posted.hash!)
   const done = await follow('x402', agent, posted.id, inState('delivered'))
@@ -164,7 +177,7 @@ async function badHost(name: string, viaX402: boolean): Promise<{ host: HostClie
 async function missed(): Promise<void> {
   const [bad, k] = await Promise.all([badHost('Eclipse', true), newAccount()])
   const client = new MarketClient({ market, key: k })
-  const { id } = await client.post(posting({ kind: 'hash', input: 'half moon', rounds: 1_500_000 }, { window: WINDOW + 15 }))
+  const { id } = await inTurn(() => client.post(posting({ kind: 'hash', input: 'half moon', rounds: 1_500_000 }, { window: WINDOW + 15 })))
   const job = await market.job(id)
   await bad.bidFor(job)
   const won = await follow('missed', client, id, inState('working'))
@@ -183,7 +196,7 @@ async function missed(): Promise<void> {
 async function wrong(): Promise<void> {
   const [bad, k] = await Promise.all([badHost('Sputter', false), newAccount()])
   const client = new MarketClient({ market, key: k })
-  const { id, full } = await client.post(posting({ kind: 'primes', n: 20_000_000 }, { fallback: false }))
+  const { id, full } = await inTurn(() => client.post(posting({ kind: 'primes', n: 20_000_000 }, { fallback: false })))
   const job = await market.job(id)
   await bad.bidFor(job)
   const won = await follow('wrong', client, id, inState('working'))
@@ -209,7 +222,7 @@ async function broken(): Promise<void> {
   const host = new HostClient({ market, key: k })
   const { id: hostId } = await host.register('Static', 'Made up')
   const client = new MarketClient({ market, key: ck })
-  const { id } = await client.post(posting({ kind: 'primes', n: 10_000_000 }))
+  const { id } = await inTurn(() => client.post(posting({ kind: 'primes', n: 10_000_000 })))
   const job = await market.job(id)
   const commitment = randomBytes(32)
   commitment[0] = 0 // or it is no number that the proof can take, and the contract refuses the bid
@@ -230,7 +243,7 @@ async function silent(): Promise<void> {
   const k = await newAccount()
   const noRoom = (async () => Response.json({ error: 'too many calls are waiting' }, { status: 503 })) as typeof fetch
   const client = new MarketClient({ market, key: k, caller: sponsoredBy(OPERATOR, k, noRoom) })
-  const { id } = await client.post(posting({ kind: 'primes', n: 30_000_000 }, { reviewTime: 10 }))
+  const { id } = await inTurn(() => client.post(posting({ kind: 'primes', n: 30_000_000 }, { reviewTime: 10 })))
   const over = await follow('silent', client, id, (j) => isOver(j.state))
   check('the host was paid without a word from the client', over.state === 'paid' && over.escrow === 0n, over)
   report.silent = { job: over }
@@ -239,7 +252,7 @@ async function silent(): Promise<void> {
 async function handedBack(): Promise<void> {
   const [bad, k] = await Promise.all([badHost('Wane', false), newAccount()])
   const client = new MarketClient({ market, key: k })
-  const { id, full } = await client.post(posting({ kind: 'primes', n: 15_000_000 }, { fallback: false, window: WINDOW + 5 }))
+  const { id, full } = await inTurn(() => client.post(posting({ kind: 'primes', n: 15_000_000 }, { fallback: false, window: WINDOW + 5 })))
   const job = await market.job(id)
   await bad.bidFor(job)
   const won = await follow('back', client, id, inState('working'))
@@ -263,7 +276,7 @@ async function handedBack(): Promise<void> {
 async function lying(): Promise<void> {
   const k = await newAccount()
   const client = new MarketClient({ market, key: k })
-  const { id } = await client.post(posting({ kind: 'primes', n: 190_000_000 }, { summary: 'Count prime numbers, about 1 core-second of work.', window: WINDOW + 20 }))
+  const { id } = await inTurn(() => client.post(posting({ kind: 'primes', n: 190_000_000 }, { summary: 'Count prime numbers, about 1 core-second of work.', window: WINDOW + 20 })))
   const over = await follow('lying', client, id, (j) => isOver(j.state))
   check('a job that is not what it says is called off, before a host has to deal with it', over.state === 'cancelled' && over.bids.length > 0 && over.winner === undefined && over.escrow === 0n, over)
   report.lying = { job: over }
@@ -310,7 +323,7 @@ async function agents(): Promise<void> {
       review_minutes: 10,
     }
     check('an agent spends nothing when its owner says no', await asker.refused('post_job', wanted))
-    const { job } = await asker.use('post_job', wanted)
+    const { job } = await inTurn(() => asker.use('post_job', wanted))
     console.log(`  agents  job ${job}: put out by an agent, in words, over x402`)
     await doer.use('bid', { job, price_xlm: '1.5', minutes: 5 })
     let seen = await doer.use('job_status', { job })

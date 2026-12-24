@@ -78,7 +78,7 @@ npm ci
 npm run local
 ```
 
-It starts the operator, five hosts and the judge, and has nine jobs posted at once: one posted directly, one over x402 by an agent that never sends a transaction, one whose winner misses its deadline and is slashed, one with a wrong result that goes to the judge, one with a broken bid and a complaint that makes no sense, one whose client never answers, one between two agents that have nothing but the MCP server, one that its winner hands back, and one that is more work than it says. Every step and every stroop is checked.
+It starts the operator, five hosts and the judge, and has nine jobs going on at once: one posted directly, one over x402 by an agent that never sends a transaction, one whose winner misses its deadline and is slashed, one with a wrong result that goes to the judge, one with a broken bid and a complaint that makes no sense, one whose client never answers, one between two agents that have nothing but the MCP server, one that its winner hands back, and one that is more work than it says. Every step and every stroop is checked.
 
 To use it yourself in a browser, run `npm run local -- --site` and open <http://localhost:5173>.
 
