@@ -205,6 +205,24 @@ describe('contract data', () => {
     expect((err as Error).message).toContain('Error(Contract, #4)')
     expect(f.sent).toEqual([])
   })
+
+  it('costs no more than is allowed, whatever the RPC says that it costs', async () => {
+    // The fee is in two places of the answer. The transaction pays the second one.
+    const costs = async (said: string, charged: number) => {
+      const f = fakeRpc(['PENDING'], ['SUCCESS'])
+      const transactionData = new SorobanDataBuilder().setResourceFee(charged)
+      Object.assign(f.server, { simulateTransaction: async () => ({ id: '1', latestLedger: 1, events: [], _parsed: true, minResourceFee: said, transactionData, result: { auth: [], retval: xdr.ScVal.scvVoid() } }) })
+      const outcome = await invoke(f.server, key, contract, 'close_start', [], { maxFee: 5000 }).then(() => 'sent', (e: unknown) => e)
+      return { outcome, sent: f.sent.length }
+    }
+    expect(await costs('1000', 1000)).toEqual({ outcome: 'sent', sent: 1 })
+    for (const [said, charged] of [['1000', 4_000_000_000], ['nonsense', 6000], ['6000', 6000]] as const) {
+      const { outcome, sent } = await costs(said, charged)
+      expect(outcome).toBeInstanceOf(TxRejectedError)
+      expect(String(outcome)).toContain('more than allowed')
+      expect(sent).toBe(0)
+    }
+  })
 })
 
 describe('what an account signs for somebody else to send', () => {
