@@ -12,7 +12,7 @@ export const MARKET = env.VITE_MARKET_CONTRACT ?? 'CC26GBLXVQIKCZNPZ62LLGV4L6UTE
  */
 export const OPERATOR_URL = (env.VITE_MARKET_OPERATOR_URL ?? '').replace(/\/$/, '')
 
-export const REPO = 'https://github.com/valeriusxix/cella-market'
+export const REPO = 'https://github.com/valeriusxix/Novi'
 
 /** A network on this machine (`npm run local -- --site`): quicker ledgers, and no explorer. */
 export const IS_LOCAL = /^http:/.test(env.VITE_MARKET_RPC_URL ?? '')

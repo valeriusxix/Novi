@@ -2,7 +2,7 @@
 
 ## The second review, December 2026
 
-A second review, of the code at commit `06deb4a`, found 13 more flaws: one serious, four of medium weight and eight small ones. Again none of them let anybody take money out of escrow. All 13 are fixed in the code. For two of them, 10 and 11, the owner of the repository also has something to do, and 4 is made costly and not impossible.
+A second review, of the code at commit `10d876b`, found 13 more flaws: one serious, four of medium weight and eight small ones. Again none of them let anybody take money out of escrow. All 13 are fixed in the code. For two of them, 10 and 11, the owner of the repository also has something to do, and 4 is made costly and not impossible.
 
 Each has tests, but for 10, which is a setting on GitHub. To see that they notice, 28 of the changes were undone in a copy, one at a time, and a test failed each time. `npm run local` also plays through 1 and 6 with the real contract, and pays the bond of 4 and the price of 5. After that everything was run [on testnet](testnet.md).
 
@@ -26,7 +26,7 @@ The contract has changed with this, so none of it holds for a market that was ma
 
 ## The first review, December 2026
 
-A review of the code at commit `e0e10d1` found 15 flaws, four of them serious. None of them let anybody take money out of escrow. Eleven are fixed, and four are closed in part: 3, 7, 14 and 15. This is what became of each.
+A review of the code at commit `9b8ea6b` found 15 flaws, four of them serious. None of them let anybody take money out of escrow. Eleven are fixed, and four are closed in part: 3, 7, 14 and 15. This is what became of each.
 
 Every finding was checked twice. **First** with 24 tests for findings 1 to 14, and `cargo audit` for 15: all of them failed on the old code. The tests that belong to it now are named below. **Then** by reading the finished code again, finding by finding, followed by [a full run on testnet](testnet.md). That second look turned up five more gaps, which are listed at the end.
 

@@ -16,7 +16,7 @@
  *   MARKET_ASK_OWNER  yes to have the owner asked before each step that locks or pays money (no)
  *
  * Runs over stdio, for example in an MCP client config, with the full path of this repository:
- *   { "command": "node", "args": ["/path/to/cella-market/packages/mcp/bin/market-mcp.mjs"], "env": { ... } }
+ *   { "command": "node", "args": ["/path/to/Novi/packages/mcp/bin/market-mcp.mjs"], "env": { ... } }
  * It is not on npm. Whatever has its name there is not this program, and would get the agent's secret.
  */
 import { homedir } from 'node:os'
