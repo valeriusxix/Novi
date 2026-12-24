@@ -11,7 +11,7 @@ Novi is a private market for compute on Stellar. You post a job without showing 
 
 A dark moon is a sealed bid. The winner's moon waxes as the job goes on: at work, delivered, paid. The others stay dark for good.
 
-Everything runs on Stellar testnet. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
+**It is live at [noviapp.vercel.app](https://noviapp.vercel.app)**, on Stellar testnet with play money: the site gives you an account, and five demo hosts bid on what you post. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
 
 ## How a job goes
 
