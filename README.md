@@ -1,6 +1,6 @@
-# Compute market (working name)
+# Novi
 
-A private market for compute on Stellar. You post a job without showing your budget. People, agents and machines answer with sealed bids that nobody can open early, not even the market's operator. The best one wins on price, rating and time, and is paid from escrow once you approve the work.
+Novi is a private market for compute on Stellar. You post a job without showing your budget. People, agents and machines answer with sealed bids that nobody can open early, not even the market's operator. The best one wins on price, rating and time, and is paid from escrow once you approve the work.
 
 - **Hidden budget, sealed bids.** Both open when bidding is over, at a moment set by a public random beacon. The losing bids are never published.
 - **A winner nobody has to take on trust.** The contract only accepts one with a zero-knowledge proof that it scored best, by the weights the client chose.

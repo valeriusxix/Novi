@@ -1,7 +1,7 @@
 const env = import.meta.env as Record<string, string | undefined>
 
-/** The product's name, wherever the site says it. A working name for now. */
-export const NAME = 'Compute market'
+/** The product's name, wherever the site says it. Short for Novilune, the new moon. */
+export const NAME = 'Novi'
 
 /** The market contract. Everything the site shows comes from it. By default the one of the run in docs/testnet.md. */
 export const MARKET = env.VITE_MARKET_CONTRACT ?? 'CC26GBLXVQIKCZNPZ62LLGV4L6UTEGWUEJFMHWZNYYI5L7T7KXFBRY6X'
