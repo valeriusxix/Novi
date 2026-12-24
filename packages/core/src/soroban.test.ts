@@ -6,6 +6,7 @@ import {
   readFrom,
   rpcServer,
   sendClassicOp,
+  signatureOfCall,
   signCall,
   signerOfCall,
   simulateCall,
@@ -236,6 +237,9 @@ describe('what an account signs for somebody else to send', () => {
       const signed = await asked(entry(inv))
       expect(signed.auth).toHaveLength(1)
       expect(signerOfCall(signed)).toBe(me)
+      expect(signatureOfCall(market, signed)).toMatchObject({ account: me, until: 61 })
+      expect(signatureOfCall(other, signed)).toBeUndefined()
+      expect(signatureOfCall(market, signed, Networks.PUBLIC)).toBeUndefined()
     }
   })
 

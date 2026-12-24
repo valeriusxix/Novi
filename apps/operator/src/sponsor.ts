@@ -76,12 +76,11 @@ export class Sponsors {
   }
 
   async send(urgent: boolean, work: (payer: Keypair) => Promise<SentTx>): Promise<SentTx> {
-    const { feesPerDay } = this.opts
-    const spent = this.spentToday()
-    if (!this.known && !urgent) throw new RequestError(503, 'the operator has just started and does not know yet what it spent on fees today. Try again in a moment, or send the call from an account of your own')
-    if (spent >= feesPerDay * (!this.known ? 0.2 : urgent ? 1 : 0.8)) throw new RequestError(503, 'the fees for today are used up. Send the call from an account of your own')
+    this.checkBudget(urgent)
     const payer = await this.take(urgent)
     try {
+      // Again, as those that were in line before it may have used up what there was.
+      this.checkBudget(urgent)
       const sent = await work(payer)
       this.spent += sent.fee ?? 0
       return sent
@@ -93,6 +92,13 @@ export class Sponsors {
     } finally {
       this.give(payer)
     }
+  }
+
+  private checkBudget(urgent: boolean): void {
+    const { feesPerDay } = this.opts
+    const spent = this.spentToday()
+    if (!this.known && !urgent) throw new RequestError(503, 'the operator has just started and does not know yet what it spent on fees today. Try again in a moment, or send the call from an account of your own')
+    if (spent >= feesPerDay * (!this.known ? 0.2 : urgent ? 1 : 0.8)) throw new RequestError(503, 'the fees for today are used up. Send the call from an account of your own')
   }
 
   private take(urgent: boolean): Promise<Keypair> {

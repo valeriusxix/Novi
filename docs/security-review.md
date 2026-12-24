@@ -1,5 +1,21 @@
 # Security reviews
 
+## The third review, December 2026
+
+A third review, of the code at commit `8a78e31`, found 7 more flaws: one of medium weight and six small ones. None of them is in the contract or the circuit, and none lets anybody take money out of escrow. All 7 are fixed. The contract is the same, so the market that is live can stay. Its programs and the site have to be deployed again.
+
+Each has a test. To see that they notice, each fix was undone in a copy, some in several ways, and a test failed each time.
+
+| | What was wrong | What is different now | Tests |
+|---|---|---|---|
+| 1 | The operator limits the calls that it sends for an account, but only read the name in a signature and did not check it. So anybody could use up what another account may send, and a host that relied on the operator could miss its deadline and lose its deposit | A signature has to be real, for this very call to this market, and still good. It counts once, however often it is sent, as anybody can read it on chain afterwards. **It has to be the account's own key.** Contract accounts, and other signers of an account, send their calls themselves | `desk.test.ts`: *do not count against an account that did not sign them*, *count once*; `soroban.test.ts`: *is the call it wants* |
+| 2 | Calls that were waiting when the day's money for fees ran out were still paid for | They are turned away, and their accounts can send them themselves | `sponsor.test.ts`: *also for the calls that were in line* |
+| 3 | A job could have more in it than the site shows to its winner. The judge would have seen it, and gone by it | A job holds what belongs to its kind and nothing else. The operator calls any other off | `work.test.ts`: *hold a job and nothing besides* |
+| 4 | A result of a few kilobytes that was nested thousands deep could not be shown to its client, by the site or by the MCP server. The client would have paid for it once its time to look was up | A result nested more than 32 deep is shown as the text that it is | `work.test.ts`: *nested very deep* |
+| 5 | A job with a word like `constructor` for its kind stopped its own page on the site | Such a word is shown like any other | `site.test.ts`: *whatever a stranger writes* |
+| 6 | A new host that joined through the operator took its number from the operator's answer. With a wrong one, what it paid in later went to another host | The SDK asks the market for the number | `sdk.test.ts`: *goes by the number that the market has for it* |
+| 7 | An agent could hand back a job without its owner being asked, although that costs half the deposit | The owner is asked, and told what it costs | `mcp.test.ts`: *asks the owner before it hands a job back* |
+
 ## The second review, December 2026
 
 A second review, of the code at commit `10d876b`, found 13 more flaws: one serious, four of medium weight and eight small ones. Again none of them let anybody take money out of escrow. All 13 are fixed in the code. For two of them, 10 and 11, the owner of the repository also has something to do, and 4 is made costly and not impossible.

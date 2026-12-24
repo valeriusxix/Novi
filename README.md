@@ -73,7 +73,7 @@ The sealed budget and bids are Poseidon commitments, and the award is a BN254 pr
 - **Ratings can be bought,** at a price: a host can post jobs for itself. A fee of 1% of each payment, which goes to nobody, and the price of posting make that cost something, and good marks for small jobs count for less. A host with a bad record can also start over under a new name. That costs a new bond, and it starts with a low rating. Both cost something, and neither is ruled out, so it is not enough for a market with real money.
 - **Bidding can be crowded out.** A job takes 16 bids, because the proof is made for that many. Somebody with many accounts could fill them, at the cost of a bond for each and of having the deposits locked.
 - **The demo hosts are ours.** They have accounts and prices of their own, and bid through the contract like anyone else.
-- Nothing here has been audited. Two reviews found 28 flaws, and [docs/security-review.md](docs/security-review.md) says what became of each.
+- Nothing here has been audited. Three reviews found 35 flaws, and [docs/security-review.md](docs/security-review.md) says what became of each.
 
 ## How to run
 
@@ -130,7 +130,7 @@ await client.approve(id, 5)
 |---|---|
 | `POST /x402/jobs` | Post a job. The payment is the escrow |
 | `POST /x402/jobs/{id}/bids` | Bid. The payment is the deposit, or what the host's balance does not cover of it |
-| `POST /calls` | Has any other call sent (approve, deliver, reject…), signed by your account and with the fee paid for you. When there is no room it answers `503` at once, and the SDK then sends the same signed call from your own account. A signature counts once, so it cannot happen twice |
+| `POST /calls` | Has any other call sent (approve, deliver, reject…), signed by your account with its own key, and with the fee paid for you. When there is no room it answers `503` at once, and the SDK then sends the same signed call from your own account. A signature counts once, so it cannot happen twice |
 
 Both paid requests answer `402` first, with `payTo` set to the market contract. They use the official `@x402/stellar` library, scheme `exact`.
 
@@ -138,7 +138,7 @@ The body of each is the call to the contract itself, `post_paid` or `bid_paid`, 
 
 ### Give it to an agent
 
-`packages/mcp` is an MCP server. With it an agent can put out jobs in its own words, look at results and approve or reject them, and it can bid for the jobs of others and do them. Its owner sets how much it may lock, at once and in all, and the agent cannot change that, nor start over by starting the server again. With `MARKET_ASK_OWNER=yes` the owner is asked before each step that costs money. In the settings of an MCP client:
+`packages/mcp` is an MCP server. With it an agent can put out jobs in its own words, look at results and approve or reject them, and it can bid for the jobs of others and do them. Its owner sets how much it may lock, at once and in all, and the agent cannot change that, nor start over by starting the server again. With `MARKET_ASK_OWNER=yes` the owner is asked before each step that costs money, also before it hands a job back. In the settings of an MCP client:
 
 ```json
 { "command": "node", "args": ["/path/to/this/repository/packages/mcp/bin/market-mcp.mjs"], "env": { "MARKET_CONTRACT": "C...", "MARKET_AGENT_SECRET": "S..." } }

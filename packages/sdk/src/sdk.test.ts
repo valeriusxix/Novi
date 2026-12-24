@@ -255,6 +255,17 @@ describe('a host', () => {
     expect(send.mock.calls[0][1]).toMatchObject({ fn: 'register', pays: 77n })
   })
 
+  it('goes by the number that the market has for it, and not by what the operator says', async () => {
+    const market = new FakeMarket()
+    const send = market.send.bind(market)
+    vi.spyOn(market, 'send').mockImplementation(async (from, call) => ({ ...(await send(from, call)), returnValue: 0 }))
+    const [first, second] = [0, 1].map(() => new HostClient({ market: market.contract, key: Keypair.random(), beacon: market.beacon.info() }))
+    await first.register('First', 'A desk')
+    expect(await second.register('Second', 'A desk')).toMatchObject({ id: 1 })
+    await second.topUp(5n)
+    expect(market.sent.at(-1)).toMatchObject({ fn: 'top_up', args: [second.key.publicKey(), 1, 5n] })
+  })
+
   it('can check whether the operator had a reason to leave a bid out', async () => {
     const other = new HostClient({ market: market.contract, key: Keypair.random(), beacon: market.beacon.info() })
     await other.register('Another', 'A desk')

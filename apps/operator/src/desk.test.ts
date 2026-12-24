@@ -187,10 +187,61 @@ describe('calls that are sent for others', () => {
     stop()
     await open({ http: { clientIpHeader: 'x-real-ip' }, desk: { callsPerAccount: 3 } })
     refuses = 'HostError: Error(Contract, #130)' // so that nothing has to be sent
-    const [one, two] = [await approve(Keypair.random()), await approve(Keypair.random())]
-    const from = async (n: number, call: SignedCall) => (await send('/calls', call, undefined, { 'x-real-ip': `203.0.113.${n}` })).status
+    const [one, two] = [Keypair.random(), Keypair.random()]
+    const from = async (n: number, key: Keypair) => (await send('/calls', await approve(key), undefined, { 'x-real-ip': `203.0.113.${n}` })).status
     expect([await from(1, one), await from(2, one), await from(3, one), await from(4, one)]).toEqual([409, 409, 409, 429])
     expect(await from(5, two)).toBe(409)
+  })
+
+  /** What a stranger gets for these calls, and then the account itself for one that it signed. */
+  async function afterThat(tries: SignedCall[], key: Keypair) {
+    const strangers: number[] = []
+    for (const call of tries) strangers.push((await send('/calls', call)).status)
+    return { strangers, itself: (await send('/calls', await approve(key))).status }
+  }
+
+  it('do not count against an account that did not sign them', async () => {
+    stop()
+    await open({ desk: { callsPerAccount: 1 } })
+    await posting().then(async ({ key, call }) => send('/x402/jobs', call, await payment(key, 200n)))
+    const [victim, stranger] = [Keypair.random(), Keypair.random()]
+    const real = await approve(victim)
+    /** The same call, with something else in its signature. */
+    const changed = (change: (c: xdr.SorobanAddressCredentials) => Partial<Pick<xdr.SorobanAddressCredentials, 'address' | 'signature' | 'nonce' | 'signatureExpirationLedger'>>, from = real): SignedCall => {
+      const { credentials, rootInvocation } = xdr.SorobanAuthorizationEntry.fromXdr(from.auth[0], 'base64')
+      if (credentials.type !== 'sorobanCredentialsAddress') throw new Error('not what was signed')
+      const c = credentials.address
+      const { address, nonce, signatureExpirationLedger, signature } = { address: c.address, nonce: c.nonce, signatureExpirationLedger: c.signatureExpirationLedger, signature: c.signature, ...change(c) }
+      const entry = new xdr.SorobanAuthorizationEntry({ credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(new xdr.SorobanAddressCredentials({ address, nonce, signatureExpirationLedger, signature })), rootInvocation })
+      return { ...from, auth: [entry.toXdr('base64')] }
+    }
+    const name = new Address(victim.publicKey()).toScAddress()
+    const forged = [
+      changed(() => ({ signature: xdr.ScVal.scvVoid() })), // no signature at all
+      changed(() => ({ address: name }), await approve(stranger)), // the stranger's own, with the name of the account
+      changed(() => ({ nonce: 1n })), // used once more
+      changed(() => ({ signatureExpirationLedger: 1e9 })), // or for longer
+      { ...real, args: calls.approve(0, 1).args.map((a) => a.toXdr('base64')) }, // under something else
+      { ...real, fn: 'cancel' },
+      await sign(victim, calls.approve(0, 5), XLM_SAC_TESTNET), // for another contract
+    ]
+    expect(await afterThat(forged, victim)).toEqual({ strangers: forged.map(() => 400), itself: 200 })
+    expect(sent.map((s) => s.fn)).toEqual(['post_paid', 'approve'])
+  })
+
+  it('count once, although anybody can read the signature on chain and send it again', async () => {
+    stop()
+    await open({ desk: { callsPerAccount: 2 } })
+    await posting().then(async ({ key, call }) => send('/x402/jobs', call, await payment(key, 200n)))
+    const key = Keypair.random()
+    const real = await approve(key)
+    expect(await afterThat([real, real, real, real], key)).toEqual({ strangers: [200, 200, 200, 200], itself: 200 })
+    expect(sent.map((s) => s.fn)).toEqual(['post_paid', 'approve', 'approve']) // one of the four, and its own
+    // The ones from long ago, of which the operator knows nothing any more.
+    const other = Keypair.random()
+    const old = await Promise.all([1, 2, 3].map(() => approve(other)))
+    Object.assign(market.contract.server, { getLatestLedger: async () => ({ sequence: 100_000 }) })
+    expect(await afterThat(old, other)).toEqual({ strangers: [409, 409, 409], itself: 200 })
   })
 })
 

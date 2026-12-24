@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { BEACON, TESTNET, type Job } from '@market/core'
 import vercel from '../../../vercel.json' with { type: 'json' }
 import { shownFrom } from './Round.tsx'
-import { ago, countdown, span, standing } from './words.ts'
+import { ago, countdown, kindName, span, standing } from './words.ts'
 
 const job = (part: Partial<Job>): Job => ({
   id: 3, state: 'open', client: 'G', openedAt: 1000, round: 5n, deposit: 10n, escrow: 100n,
@@ -20,6 +20,12 @@ describe('what the site says about a job', () => {
     expect(standing(job({ bids: [] }), 1100)).toBe('Bidding is over')
     expect(standing(job({ state: 'paid', winner }))).toBe('Approved and paid')
     expect(standing(job({ state: 'cancelled', bids: [] }))).toBe('Nobody bid')
+  })
+
+  it('is always in words, whatever a stranger writes for the kind of a job', () => {
+    expect([kindName('primes'), kindName('other')]).toEqual(['Prime count', 'other'])
+    // Anything but a text stops the page.
+    for (const kind of ['__proto__', 'constructor', 'toString', 'valueOf']) expect(kindName(kind)).toBe(kind)
   })
 
   it('lights nobody before there is a winner, and then more and more', () => {

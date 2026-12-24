@@ -5,7 +5,8 @@ export const xlm = (stroops: bigint | string) => `${stroopsToXlm(BigInt(stroops)
 export const short = (id: string, n = 4) => `${id.slice(0, n)}…${id.slice(-n)}`
 
 const KINDS: Record<string, string> = { primes: 'Prime count', hash: 'Hash chain', generate: 'Text generation', custom: 'Custom work' }
-export const kindName = (kind: string) => KINDS[kind] ?? kind
+/** Whoever posts a job can write any word for its kind, also one that every object in JavaScript has, like `constructor`. */
+export const kindName = (kind: string) => (Object.hasOwn(KINDS, kind) ? KINDS[kind] : kind)
 
 export const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 

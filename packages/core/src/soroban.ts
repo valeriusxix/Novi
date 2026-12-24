@@ -4,6 +4,7 @@ import {
   authorizeEntry,
   authorizeInvocation,
   BASE_FEE,
+  buildAuthorizationEntryPreimage,
   Contract,
   Keypair,
   Operation,
@@ -508,6 +509,40 @@ export function signerOfCall({ auth }: SignedCall): string | undefined {
   try {
     const signers = new Set(auth.map((e) => signerOf(xdr.SorobanAuthorizationEntry.fromXdr(e, 'base64'))))
     return signers.size === 1 ? [...signers][0] : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** A signature that an account really gave for a call. */
+export interface CallSignature {
+  account: string
+  /** The same for the same signature, however it is written down. */
+  id: string
+  /** The last ledger it is good for. */
+  until: number
+}
+
+/**
+ * Whose signature is under a call to this contract, or undefined if it is
+ * nobody's. `signerOfCall` only reads the name there, which anybody can write.
+ *
+ * It has to be the account's own key. Only the network can tell who else may
+ * sign for an account, or what a contract accepts for a signature.
+ */
+export function signatureOfCall(contractId: string, { fn, args, auth }: SignedCall, passphrase = TESTNET.passphrase): CallSignature | undefined {
+  try {
+    if (auth.length !== 1) return undefined
+    const entry = xdr.SorobanAuthorizationEntry.fromXdr(auth[0], 'base64')
+    const { credentials: c, rootInvocation } = entry
+    const given = c.type === 'sorobanCredentialsAddress' ? c.address : c.type === 'sorobanCredentialsAddressV2' ? c.addressV2 : undefined
+    if (!given || !isCall(rootInvocation.function, contractId, fn, args.map((a) => xdr.ScVal.fromXdr(a, 'base64')))) return undefined
+    const key = Keypair.fromPublicKey(Address.fromScAddress(given.address).toString())
+    const until = given.signatureExpirationLedger
+    const signed = hash(buildAuthorizationEntryPreimage(entry, until, passphrase).toXdr())
+    const [by, ...more] = scValToNative(given.signature) as { public_key: Uint8Array; signature: Uint8Array }[]
+    if (more.length > 0 || !Buffer.from(by.public_key).equals(Buffer.from(key.rawPublicKey())) || !key.verify(signed, by.signature)) return undefined
+    return { account: key.publicKey(), id: `${key.publicKey()} ${Buffer.from(signed).toString('hex')}`, until }
   } catch {
     return undefined
   }

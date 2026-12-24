@@ -13,7 +13,7 @@
  * Limits the owner sets, which the agent cannot change (XLM; defaults in brackets):
  *   MARKET_MAX_LOCK   most it may lock at once, for one job, one deposit or the bond of a new host (10)
  *   MARKET_MAX_TOTAL  most it locks in all, also across restarts (50)
- *   MARKET_ASK_OWNER  yes to have the owner asked before each step that locks or pays money (no)
+ *   MARKET_ASK_OWNER  yes to have the owner asked before each step that locks, pays or gives up money (no)
  *
  * Runs over stdio, for example in an MCP client config, with the full path of this repository:
  *   { "command": "node", "args": ["/path/to/Novi/packages/mcp/bin/market-mcp.mjs"], "env": { ... } }
@@ -318,6 +318,8 @@ server.registerTool(
     inputSchema: { job: jobId, not_my_fault_because: z.string().min(1).max(1000).optional().describe('Only the judge reads this. Leave it out if you just cannot or do not want to do the job.') },
   },
   answer(async ({ job, not_my_fault_because }: { job: number; not_my_fault_because?: string }) => {
+    const { deposit } = await market.job(job)
+    await askOwner(`Hand back job ${job}, which costs ${stroopsToXlm(deposit / 2n)} XLM of the deposit, unless the judge finds that it is not this host's fault?`)
     const { claimed } = await host.handBack(job, not_my_fault_because)
     return { ...jobView(await market.job(job)), the_judge_was_asked: claimed }
   }),

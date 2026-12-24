@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { PaymentPayload, PaymentRequirements, SettleResponse } from '@x402/core/types'
 import { scValToNative, xdr } from '@stellar/stellar-sdk'
-import { isOver, refusal, sendSignedCall, signerOfCall, TxRejectedError, TxUnknownError, type MarketContract, type SentTx, type SignedCall } from '@market/core'
+import { isOver, refusal, sendSignedCall, signatureOfCall, TxRejectedError, TxUnknownError, type CallSignature, type MarketContract, type SentTx, type SignedCall } from '@market/core'
 import { ClientLimiter } from './limits.ts'
 import { MAX_FEE, type Sponsors } from './sponsor.ts'
 import { X402_NETWORK, type Till } from './till.ts'
@@ -31,6 +31,8 @@ export type Paid = { payload: PaymentPayload; id: string }
 export class Desk {
   /** Answers to paid requests, so that one that is repeated (because the answer got lost) is not done twice. */
   private answered = new Map<string, Promise<PaidAnswer>>()
+  /** The same for the calls that came without a payment. */
+  private called = new Map<string, Promise<SentTx>>()
   private readonly accounts: ClientLimiter
 
   constructor(private readonly opts: DeskOptions) {
@@ -41,14 +43,21 @@ export class Desk {
   /** Send a call for the account that signed it, and pay the fee. */
   async call(call: SignedCall): Promise<SentTx> {
     if (!SPONSORED.has(call.fn)) throw new RequestError(400, `"${call.fn}" is not a call that is sent for others`)
-    return this.send(call, this.signer(call))
+    const { account, id, until } = this.signature(call)
+    // Signatures are on chain for all to see. With old ones, anybody could use up what an account may send.
+    if (until < (await this.opts.market.server.getLatestLedger()).sequence) throw new RequestError(409, 'the signature is no longer good. Sign the call again')
+    return once(this.called, id, () => this.send(call, account))
   }
 
-  /** Who signed it. A call takes one account's signature, and that account then counts as the one that asks. */
-  private signer(call: SignedCall): string {
-    const signer = call.auth.length === 1 ? signerOfCall(call) : undefined
-    if (!signer) throw new RequestError(400, 'the call must be signed by the account it is for, and by nobody else')
-    return signer
+  /**
+   * Who signed it. A call takes one account's signature, and that account then
+   * counts as the one that asks. So the signature has to be real: by its name
+   * alone, anybody could use up what that account may send.
+   */
+  private signature(call: SignedCall): CallSignature {
+    const signature = signatureOfCall(this.opts.market.id, call)
+    if (!signature) throw new RequestError(400, 'the call must be signed by the account it is for, and by nobody else')
+    return signature
   }
 
   private async send(call: SignedCall, signer: string): Promise<SentTx> {
@@ -91,30 +100,30 @@ export class Desk {
    */
   private async paid(call: SignedCall, payer: unknown, amount: bigint, about: string, payment?: Paid): Promise<PaidAnswer> {
     const { till } = this.opts
-    if (this.signer(call) !== payer) throw new RequestError(400, 'the call must be signed by the account it is for')
+    if (this.signature(call).account !== payer) throw new RequestError(400, 'the call must be signed by the account it is for')
     const price = await till.price(amount)
     if (!payment) return { price, about }
-    return this.once(payment.id, async () => {
+    return once(this.answered, payment.id, async () => {
       const transfer = await till.signature(payment.payload, price, payer)
       const { hash, returnValue, ledger } = await this.send({ ...call, auth: [...call.auth, transfer] }, payer)
       return { body: { hash, returnValue, ledger }, receipt: { success: true, transaction: hash, network: X402_NETWORK, payer } }
     })
   }
+}
 
-  /** Do a paid request once, however often it comes. */
-  private once(id: string, work: () => Promise<PaidAnswer>): Promise<PaidAnswer> {
-    const before = this.answered.get(id)
-    if (before) return before
-    const answer = work()
-    this.answered.set(id, answer)
-    const forget = () => this.answered.delete(id)
-    answer.then(
-      () => setTimeout(forget, REMEMBER_MS).unref(),
-      // There was no room for it, so nothing was done: it can come again.
-      (e) => (e instanceof RequestError && (e.status === 429 || e.status === 503) ? forget() : setTimeout(forget, REMEMBER_MS).unref()),
-    )
-    return answer
-  }
+/** Do a request once, however often it comes. */
+function once<T>(answers: Map<string, Promise<T>>, id: string, work: () => Promise<T>): Promise<T> {
+  const before = answers.get(id)
+  if (before) return before
+  const answer = work()
+  answers.set(id, answer)
+  const forget = () => answers.delete(id)
+  answer.then(
+    () => setTimeout(forget, REMEMBER_MS).unref(),
+    // There was no room for it, so nothing was done: it can come again.
+    (e) => (e instanceof RequestError && (e.status === 429 || e.status === 503) ? forget() : setTimeout(forget, REMEMBER_MS).unref()),
+  )
+  return answer
 }
 
 export const requestId = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')

@@ -45,9 +45,16 @@ export function workProblem(work: unknown): string | null {
   return bytes <= WORK_LIMITS.bytesMax ? null : `the work takes up ${bytes} bytes, and the market has room for ${WORK_LIMITS.bytesMax}. Put what is long behind a link`
 }
 
+/** All that there is to say about each kind. */
+const FIELDS: Record<WorkKind, string[]> = { primes: ['n'], hash: ['input', 'rounds'], generate: ['prompt', 'maxTokens'], custom: ['text'] }
+
 function workShapeProblem(work: unknown): string | null {
   if (!work || typeof work !== 'object') return 'the work must be an object'
   const w = work as Record<string, unknown>
+  // Whoever does the work is shown these fields. In any other, a client could hide something for the judge to find.
+  const fields = WORK_KINDS.includes(w.kind as WorkKind) ? FIELDS[w.kind as WorkKind] : undefined
+  const more = fields && Object.keys(w).find((k) => k !== 'kind' && w[k] !== undefined && !fields.includes(k))
+  if (more !== undefined) return `${w.kind} work has no "${more.slice(0, 40)}"`
   const int = (v: unknown, lo: number, hi: number) => Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi
   const text = (v: unknown, min: number) => typeof v === 'string' && v.length >= min && v.length <= WORK_LIMITS.textMax
   switch (w.kind) {
@@ -176,10 +183,28 @@ export const RESULT_FORM: Record<WorkKind, string> = {
   custom: 'whatever the job asks for',
 }
 
-/** The result, or undefined if it does not open. (A result can itself be anything, so it comes wrapped.) */
+/**
+ * How deep a result may be nested. A few thousand brackets fit into one, and a
+ * client that has them set out on a page runs out of memory. It could then not
+ * look at the result, and would pay for it when its time to do so is up.
+ */
+const RESULT_NESTING = 32
+
+/** How many brackets are open at once in a text, not counting those inside quotes. */
+function nesting(text: string): number {
+  let [open, most] = [0, 0]
+  for (const [c] of text.matchAll(/"(?:[^"\\]|\\.)*"|[[{\]}]/g)) {
+    if (c === '[' || c === '{') most = Math.max(most, ++open)
+    else if (c === ']' || c === '}') open--
+  }
+  return most
+}
+
+/** The result, or undefined if it does not open. One that is nested very deep comes as the text that it is. (A result can itself be anything, so it comes wrapped.) */
 export function openResult(letter: Uint8Array, tag: Uint8Array, client: SealKey): { output: unknown } | undefined {
   const text = openLetter(letter, `result ${Buffer.from(tag).toString('hex')}`, client)
   if (text === undefined) return undefined
+  if (nesting(text) > RESULT_NESTING) return { output: text }
   try {
     return { output: JSON.parse(text) }
   } catch {

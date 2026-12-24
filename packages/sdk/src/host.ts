@@ -64,8 +64,13 @@ export class HostClient {
   async register(name: string, hardware: string): Promise<{ id: number; hash: string }> {
     const { hostBond } = await this.market.config(true)
     const sent = await this.market.send(this.caller, calls.register(this.key.publicKey(), this.boxKey.publicKey, name, hardware, hostBond))
-    this.known = Number(sent.returnValue)
-    return { id: this.known, hash: sent.hash }
+    // The market is asked for the number. If the operator sent the call, `returnValue` is only what the operator says, and money that is paid in for a wrong number belongs to another host.
+    for (let tries = 1; ; tries++) {
+      const me = await this.me()
+      if (me) return { id: me.id, hash: sent.hash }
+      if (tries >= 5) throw new Error(`the market does not show this host yet (transaction ${sent.hash}). Look again in a moment, before you try to join once more`)
+      await pause(2000)
+    }
   }
 
   async id(): Promise<number> {

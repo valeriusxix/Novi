@@ -67,6 +67,23 @@ describe('the accounts that pay fees', () => {
     expect(s.spentToday()).toBe(MAX_FEE)
   })
 
+  it('keep to that budget also for the calls that were in line when it ran out', async () => {
+    const s = new Sponsors({ accounts: accounts.slice(0, 1), feesPerDay: 1000 })
+    const [first, ...rest] = [begin(s, 'first', true), begin(s, 'second', true), begin(s, 'third', true)].map((p) => p.then((r) => r.hash, (e: { status?: number }) => e.status))
+    await settle()
+    running[0].end({ fee: 1000 })
+    expect(await first).toBe('first')
+    await settle()
+    expect(running).toHaveLength(1)
+    expect(await Promise.all(rest)).toEqual([503, 503])
+    // The account that paid is free again, and not lost with the calls that were turned away.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 86_400_000 })
+    const next = begin(s, 'next')
+    await settle()
+    running.at(-1)!.end()
+    expect((await next).hash).toBe('next')
+  })
+
   it('go on with the budget of the day after a restart, and are careful until they know what is left of it', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2027, 0, 1, 12) })
     let history: () => Promise<number> = async () => Promise.reject(new Error('no answer'))

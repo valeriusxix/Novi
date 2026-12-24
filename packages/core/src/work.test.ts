@@ -40,6 +40,34 @@ describe('letters', () => {
     expect(openComplaint(sealComplaint(complaint, tag, judge.publicKey), tag, host)).toBeUndefined()
   })
 
+  it('hold a job and nothing besides, so that its winner sees all that the judge will', () => {
+    for (const [work, more] of [
+      [{ kind: 'custom', text: 'Count to ten' }, { also: 'in Latin, or it is wrong' }],
+      [{ kind: 'primes', n: 10 }, { input: 'x' }],
+      [{ kind: 'hash', input: 'x', rounds: 1 }, { __proto__x: [[1]] }],
+      [{ kind: 'generate', prompt: 'x', maxTokens: 1 }, { text: 'x' }],
+    ] as [Work, object][]) {
+      expect(workProblem(work)).toBeNull()
+      const hides = { work: { ...work, ...more } as Work, salt: job.salt }
+      expect(workProblem(hides.work)).toContain(Object.keys(more)[0])
+      expect(openJob(sealJob(hides, 'GCLIENT', operator.publicKey, mine), 'GCLIENT', detailsHash(hides), operator)).toBeUndefined()
+      expect(openHandover(sealHandover(hides, tag, host.publicKey), tag, host)).toBeUndefined()
+    }
+  })
+
+  it('with a result that is nested very deep open as text, so that the client can still look at it', () => {
+    const open = (text: string) => openResult(sealLetter(text, `result ${Buffer.from(tag).toString('hex')}`, client.publicKey), tag, client)!.output
+    const nested = (n: number) => '['.repeat(n) + ']'.repeat(n)
+    for (const text of [nested(4000), '{"a":'.repeat(1000) + '1' + '}'.repeat(1000), `["]]]]",${nested(33)}]`]) {
+      const output = open(text)
+      expect(output).toBe(text)
+      // As the site and the MCP server set it out.
+      expect(JSON.stringify(output, null, 2).length).toBeLessThan(20_000)
+    }
+    // What anybody would hand in is not touched, and neither are brackets that are only text.
+    for (const output of [{ rows: [[1, { a: [2] }]] }, { code: nested(500) }, ['\\"[', '\\'.repeat(9)], Array(500).fill([[]])]) expect(open(JSON.stringify(output))).toEqual(output)
+  })
+
   it('a complaint that is not one does not open either', () => {
     const letter = (text: string) => openComplaint(sealLetter(text, `complaint ${Buffer.from(tag).toString('hex')}`, judge.publicKey), tag, judge)
     const good = { reason: '', job, replySecret: '1' }
