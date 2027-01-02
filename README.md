@@ -11,7 +11,7 @@ Novi is a private market for compute on Stellar. You post a job without showing 
 
 A dark moon is a sealed bid. The winner's moon waxes as the job goes on: at work, delivered, paid. The others stay dark for good.
 
-**It is live at [noviapp.vercel.app](https://noviapp.vercel.app)**, on Stellar testnet with play money: the site gives you an account, and five demo hosts bid on what you post. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
+**It is live at [noviapp.pages.dev](https://noviapp.pages.dev)**, on Stellar testnet with play money: the site gives you an account, and five demo hosts bid on what you post. [docs/testnet.md](docs/testnet.md) goes through a full run, with every transaction.
 
 ## Who it is for
 
@@ -77,7 +77,7 @@ The sealed budget and bids are Poseidon commitments, and the award is a BN254 pr
 
 ## How to run
 
-The quickest look is the [live site](https://noviapp.vercel.app): post a job there with play money, and the demo hosts bid on it.
+The quickest look is the [live site](https://noviapp.pages.dev): post a job there with play money, and the demo hosts bid on it.
 
 You need Node 22 and [Rust](https://rustup.rs). This runs the whole market on your machine, on a small Stellar network that executes the real contract, with no accounts, keys or internet needed after the install:
 
